@@ -1,24 +1,10 @@
 package stages
 
-import (
-	"github.com/layer5io/meshery/server/helpers"
-	"github.com/layer5io/meshkit/models/oam/core/v1alpha1"
-)
+// import "github.com/meshery/meshery/server/models/pattern/patterns"
 
-// import "github.com/layer5io/meshery/server/models/pattern/patterns"
+const DryRunResponseKey = "dryRunResponse"
 
-const DRY_RUN_RESPONSE_KEY = "dryRunResponse"
-
-type DryRunResponse struct {
-	Status string
-	Causes []DryRunFailureCause
-}
-type DryRunFailureCause struct {
-	Type    string
-	Message string
-	Field   string
-}
-
+// DryRun returns the ChainStageFunction that performs the dry-run stage in the pattern processing chain.
 // There are two types of errors here:
 // 1. Error while performing the Dry Run (when the DryRun request could not be sent)
 // 2. Errors in Dry Run (when the Dry Run request was performed successfully but there are errors in the Object sent for DryRun)
@@ -32,19 +18,17 @@ func DryRun(prov ServiceInfoProvider, act ServiceActionProvider) ChainStageFunct
 			act.Terminate(err)
 			return
 		}
-		var comps []v1alpha1.Component
-		for name := range data.Pattern.Services {
-			comp, err := data.Pattern.GetApplicationComponent(name)
-			if err != nil {
-				continue
-			}
-			comp.ObjectMeta.Annotations = helpers.MergeStringMaps(
-				v1alpha1.GetAnnotationsForWorkload(data.PatternSvcWorkloadCapabilities[name]),
-				comp.ObjectMeta.Annotations,
-			)
-			comps = append(comps, comp)
+
+		// Only filtering an ignored component calls for checking the
+		// remaining dependencies before running the simulation.
+		if len(ignoredComponents(data.declared)) == 0 {
+			processAnnotations(data.Pattern)
+		} else if _, err := executionPlan(data, prov.IsDelete()); err != nil {
+			act.Terminate(err)
+			return
 		}
-		resp, err := act.DryRun(comps)
+
+		resp, err := act.DryRun(data.Pattern.Components)
 		if err != nil {
 			act.Terminate(err)
 			return
@@ -53,7 +37,7 @@ func DryRun(prov ServiceInfoProvider, act ServiceActionProvider) ChainStageFunct
 		if data.Other == nil {
 			data.Other = make(map[string]interface{})
 		}
-		data.Other[DRY_RUN_RESPONSE_KEY] = resp
+		data.Other[DryRunResponseKey] = resp
 		data.Lock.Unlock()
 		if next != nil {
 			next(data, err)

@@ -1,21 +1,26 @@
 package stages
 
 import (
+	"context"
 	"sync"
 
-	"github.com/layer5io/meshery/server/models/pattern/core"
-	meshmodel "github.com/layer5io/meshkit/models/meshmodel/core/v1alpha1"
+	"github.com/meshery/schemas/models/core"
+	"github.com/meshery/schemas/models/v1beta2/component"
+	pattern "github.com/meshery/schemas/models/v1beta3/design"
 )
 
 // Data is the struct that will be passed on each stage
 type Data struct {
-	Pattern                        *core.Pattern
-	PatternSvcWorkloadCapabilities map[string]meshmodel.ComponentDefinition
-	PatternSvcTraitCapabilities    map[string][]core.TraitCapability //Deprecated. This will be removed and is currently being used to carry properties
-
+	Ctx                           context.Context
+	Pattern                       *pattern.PatternFile
+	DeclartionToDefinitionMapping map[core.Uuid]component.ComponentDefinition
 	// Other is for passing metadata across different stages
 	Lock  sync.Mutex
 	Other map[string]interface{}
+
+	// declared holds the design's components as declared, before Format
+	// excluded the ignored ones, so that references keep their indexes.
+	declared []*component.ComponentDefinition
 }
 
 // ChainStageFunction is the type for function that will be invoked on each stage of the chain

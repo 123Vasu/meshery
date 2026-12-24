@@ -4,8 +4,9 @@ import (
 	"io"
 	"os"
 
-	"github.com/layer5io/meshkit/logger"
+	"github.com/meshery/meshkit/logger"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/viper"
 )
 
 // TerminalFormatter is exported
@@ -17,22 +18,27 @@ func (f *TerminalFormatter) Format(entry *log.Entry) ([]byte, error) {
 	return append([]byte(entry.Message), '\n'), nil
 }
 
-// Call this function to setup logrus
+// SetupLogrusFormatter sets up logrus with the terminal formatter
 func SetupLogrusFormatter() {
 	//log formatter for improved UX
 	log.SetFormatter(new(TerminalFormatter))
 }
 
-// Initialize Meshkit Logger instance
-func SetupMeshkitLogger(debugLevel bool, output io.Writer) {
-	logger, err := logger.New("mesheryctl", logger.Options{
-		Format:     logger.TerminalLogFormat,
-		DebugLevel: debugLevel,
-		Output:     output,
+// SetupMeshkitLogger initializes a Meshkit logger instance.
+// A true debugLevel forces debug logging; false preserves the Viper log level.
+func SetupMeshkitLogger(name string, debugLevel bool, output io.Writer) logger.Handler {
+	logLevel := viper.GetInt("LOG_LEVEL")
+	if debugLevel {
+		logLevel = int(log.DebugLevel)
+	}
+	logger, err := logger.New(name, logger.Options{
+		Format:   logger.TerminalLogFormat,
+		LogLevel: logLevel,
+		Output:   output,
 	})
 	if err != nil {
 		log.Error(err)
 		os.Exit(1)
 	}
-	Log = logger
+	return logger
 }

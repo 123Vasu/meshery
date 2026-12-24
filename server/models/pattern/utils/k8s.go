@@ -1,12 +1,15 @@
+// not in use
 package utils
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
-	"github.com/layer5io/meshery/server/helpers"
-	"github.com/sirupsen/logrus"
+	"github.com/meshery/meshery/server/helpers"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshkit/logger"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,8 +19,20 @@ import (
 	"k8s.io/client-go/dynamic"
 )
 
+const defaultK8sRequestTimeout = 30 * time.Second
+
+func withDefaultK8sTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultK8sRequestTimeout)
+}
+
 // CreateK8sResource takes a dynamic client and resource info and tries to create
-// that resource.
+// that resource. If ctx has no deadline, a 30s default timeout is applied.
 //
 // If a resource already exists and has the label controller set to "meshery"
 // then it will try to update the resource.
@@ -31,13 +46,18 @@ import (
 //	"controller": "meshery"
 //	"source" : "pattern"
 func CreateK8sResource(
+	ctx context.Context,
 	client dynamic.Interface,
 	group,
 	version,
 	resource string,
 	object interface{},
 	force bool,
+	log logger.Handler,
 ) error {
+	ctx, cancel := withDefaultK8sTimeout(ctx)
+	defer cancel()
+
 	resourceByt, err := json.Marshal(object)
 	if err != nil {
 		return fmt.Errorf("failed to convert given resource into json object")
@@ -61,19 +81,22 @@ func CreateK8sResource(
 		Resource: resource,
 	}
 
-	// Create namespace
-	if err := CreateNamespace(client, obj.GetNamespace()); err != nil {
-		return err
+	// Create namespace (skip for cluster-scoped resources)
+	if namespace := obj.GetNamespace(); namespace != "" {
+		if err := CreateNamespace(ctx, client, namespace); err != nil {
+			return err
+		}
 	}
 
 	if _, err := client.
 		Resource(gvr).
 		Namespace(obj.GetNamespace()).
-		Create(context.TODO(), obj, metav1.CreateOptions{
+		Create(ctx, obj, metav1.CreateOptions{
 			FieldManager: "meshery",
 		}); err != nil {
 		if !errors.IsAlreadyExists(err) {
-			logrus.Error("error occurred while creating resource: ", err)
+			err = models.ErrCreateResourceEntry(err)
+			log.Error(err)
 			return err
 		}
 
@@ -83,54 +106,62 @@ func CreateK8sResource(
 		prevObj, err := client.
 			Resource(gvr).
 			Namespace(obj.GetNamespace()).
-			Get(context.TODO(), obj.GetName(), metav1.GetOptions{})
+			Get(ctx, obj.GetName(), metav1.GetOptions{})
 		if err != nil {
-			logrus.Error("failed to get pre-existing resource: ", err)
+			err = models.ErrGetResource(err, obj.GetName(), obj.GetNamespace())
+			log.Error(err)
 			return err
 		}
 
 		prevObjLables := prevObj.GetLabels()
 		if prevObjLables["controller"] != "meshery" {
 			if force {
-				logrus.Info("resource not maintained by \"meshery\" - force recreating")
+				log.Info("resource not maintained by \"meshery\" - force recreating")
 				if err := client.
 					Resource(gvr).
 					Namespace(obj.GetNamespace()).
-					Delete(context.TODO(), obj.GetName(), metav1.DeleteOptions{}); err != nil {
-					logrus.Error("failed to delete resource: ", err)
-					return fmt.Errorf("failed to delete resource: %s", obj.GetName())
+					Delete(ctx, obj.GetName(), metav1.DeleteOptions{}); err != nil {
+					err = models.ErrDeleteResource(err, obj.GetName(), obj.GetNamespace())
+					log.Error(err)
+					return err
 				}
 
 				if _, err := client.
 					Resource(gvr).
 					Namespace(obj.GetNamespace()).
-					Create(context.TODO(), obj, metav1.CreateOptions{
+					Create(ctx, obj, metav1.CreateOptions{
 						FieldManager: "meshery",
 					}); err != nil {
-					logrus.Error("failed to recreate resource: ", err)
-					return fmt.Errorf("failed to recreate resource: %s", obj.GetName())
+					err = models.ErrRecreateResource(err, obj.GetName(), obj.GetNamespace())
+					log.Error(err)
+					return err
 				}
 			}
 
-			return fmt.Errorf("failed to create resource: %s - resource already exists and is not maintained by \"meshery\"", obj.GetName())
+			err = models.ErrCreateResourceEntry(fmt.Errorf("failed to create resource: %s - resource already exists and is not maintained by \"meshery\"", obj.GetName()))
+			log.Error(err)
+			return err
 		}
 
 		if _, err := client.
 			Resource(gvr).
 			Namespace(obj.GetNamespace()).
-			Patch(context.TODO(), obj.GetName(), types.MergePatchType, resourceByt, metav1.PatchOptions{
+			Patch(ctx, obj.GetName(), types.MergePatchType, resourceByt, metav1.PatchOptions{
 				FieldManager: "meshery",
 			}); err != nil {
-			logrus.Error(err)
-			return fmt.Errorf("failed to update the resource")
+			err = models.ErrUpdateResource(obj.GetName(), obj.GetNamespace())
+			log.Error(err)
+			return err
 		}
 	}
 
 	return nil
 }
 
-// DeleteK8sResouce deletes the given kubernetes resource
+// DeleteK8sResource deletes the given kubernetes resource.
+// If ctx has no deadline, a 30s default timeout is applied.
 func DeleteK8sResource(
+	ctx context.Context,
 	client dynamic.Interface,
 	group,
 	version,
@@ -138,6 +169,9 @@ func DeleteK8sResource(
 	namespace,
 	name string,
 ) error {
+	ctx, cancel := withDefaultK8sTimeout(ctx)
+	defer cancel()
+
 	return client.
 		Resource(schema.GroupVersionResource{
 			Group:    group,
@@ -145,10 +179,15 @@ func DeleteK8sResource(
 			Resource: resource,
 		}).
 		Namespace(namespace).
-		Delete(context.TODO(), name, metav1.DeleteOptions{})
+		Delete(ctx, name, metav1.DeleteOptions{})
 }
 
-func CreateNamespace(client dynamic.Interface, namespace string) error {
+// CreateNamespace creates a new Kubernetes namespace with the given name.
+// If ctx has no deadline, a 30s default timeout is applied.
+// It uses the dynamic client to create the namespace and returns an error if the creation fails.
+func CreateNamespace(ctx context.Context, client dynamic.Interface, namespace string) error {
+	ctx, cancel := withDefaultK8sTimeout(ctx)
+	defer cancel()
 	ns := v1.Namespace{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
@@ -168,7 +207,7 @@ func CreateNamespace(client dynamic.Interface, namespace string) error {
 		Group:    "",
 		Version:  "v1",
 		Resource: "namespaces",
-	}).Patch(context.TODO(), namespace, types.ApplyPatchType, data, metav1.PatchOptions{
+	}).Patch(ctx, namespace, types.ApplyPatchType, data, metav1.PatchOptions{
 		FieldManager: "meshery",
 	}); err != nil {
 		return err

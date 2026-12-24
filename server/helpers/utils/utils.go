@@ -1,18 +1,62 @@
 package utils
 
 import (
-	"crypto/md5"
-	"encoding/hex"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html/template"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 
-	"github.com/layer5io/meshkit/models/meshmodel/core/v1alpha1"
+	"github.com/meshery/meshkit/encoding"
+	"github.com/meshery/meshkit/utils"
+	"github.com/meshery/schemas/models/v1beta1/model"
+	"github.com/meshery/schemas/models/v1beta3/component"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
+	"gorm.io/gorm"
 )
+
+const (
+	HelmChartURL          = "https://meshery.io/charts/"
+	HelmChartName         = "meshery"
+	HelmChartOperatorName = "meshery-operator"
+	MesheryFolder         = ".meshery"
+	ManifestsFolder       = "manifests"
+	RegistryLocation      = ".meshery/models"
+	DefVersion            = "1.0.0"
+)
+
+// SplitAndTrim splits s on any rune that appears in delims, trims whitespace
+// from each resulting field, and discards empty entries. Use this when reading
+// delimited values from an environment variable via viper.GetString:
+// viper.GetStringSlice does not split a single delimited env-var value into
+// multiple slice entries when AutomaticEnv is enabled, so the whole string
+// flows through as one element. Pass the full set of expected separator
+// characters — e.g. ", \t\n\r" — to accept either comma-separated or
+// whitespace-separated configurations, which both forms appear across the
+// Meshery manifests in install/.
+func SplitAndTrim(s, delims string) []string {
+	if s == "" {
+		return nil
+	}
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		return strings.ContainsRune(delims, r)
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
 
 // RecursiveCastMapStringInterfaceToMapStringInterface will convert a
 // map[string]interface{} recursively => map[string]interface{}
@@ -104,38 +148,20 @@ func ToMapStringInterface(mp interface{}) map[string]interface{} {
 	return res
 }
 
-func IsClosed(ch chan struct{}) bool {
-	if ch == nil {
-		return true
-	}
-	select {
-	case <-ch:
-		return true
-	default:
-	}
-	return false
-}
-
 const UI = "../../ui/public/static/img/meshmodels" //Relative to cmd/main.go
 var UISVGPaths = make([]string, 1)
-var hashCheckSVG = make(map[string]string)
-var mx sync.Mutex
 
-func writeHashCheckSVG(key string, val string) {
-	mx.Lock()
-	hashCheckSVG[key] = val
-	mx.Unlock()
-}
+func writeSVGHelper(svgColor, svgWhite, svgComplete string, dirname, filename string) (svgColorPath, svgWhitePath, svgCompletePath string) {
 
-func WriteSVGsOnFileSystem(comp *v1alpha1.ComponentDefinition) {
+	filename = strings.ToLower(filename)
 	successCreatingDirectory := false
-	defer func(s bool) {
+	defer func() {
 		if successCreatingDirectory {
-			UISVGPaths = append(UISVGPaths, filepath.Join(UI, comp.Model.Name))
+			UISVGPaths = append(UISVGPaths, filepath.Join(UI, dirname))
 		}
-	}(successCreatingDirectory)
-	if comp.Metadata["svgColor"] != "" {
-		path := filepath.Join(UI, comp.Model.Name, "color")
+	}()
+	if svgColor != "" {
+		path := filepath.Join(UI, dirname, "color")
 		err := os.MkdirAll(path, 0777)
 		if err != nil {
 			fmt.Println(err)
@@ -143,33 +169,17 @@ func WriteSVGsOnFileSystem(comp *v1alpha1.ComponentDefinition) {
 		}
 		successCreatingDirectory = true
 
-		x, ok := comp.Metadata["svgColor"].(string)
-		if ok {
-			hash := md5.Sum([]byte(x))
-			hashString := hex.EncodeToString(hash[:])
-			pathsvg := hashCheckSVG[hashString]
-			if pathsvg != "" { // the image has already been loaded, point the component to that path
-				comp.Metadata["svgColor"] = pathsvg
-				goto White
-			} else {
-				f, err := os.Create(filepath.Join(path, comp.Kind+"-"+comp.Model.DisplayName+"-color.svg"))
-				if err != nil {
-					fmt.Println(err)
-					return
-				}
-				_, err = f.WriteString(x)
-				if err != nil {
-					fmt.Println(err)
-					return
-				}
-				comp.Metadata["svgColor"] = getRelativePathForAPI(filepath.Join(comp.Model.Name, "color", comp.Kind+"-"+comp.Model.DisplayName+"-color.svg")) //Replace the actual SVG with path to SVG
-				writeHashCheckSVG(hashString, comp.Metadata["svgColor"].(string))
-			}
+		err = os.WriteFile(filepath.Join(path, filename+"-color.svg"), []byte(svgColor), 0644)
+		if err != nil {
+			fmt.Println(err)
+			return
 		}
+		svgColorPath = getRelativePathForAPI(filepath.Join(dirname, "color", filename+"-color.svg")) //Replace the actual SVG with path to SVG
+
 	}
-White:
-	if comp.Metadata["svgWhite"] != "" {
-		path := filepath.Join(UI, comp.Model.Name, "white")
+
+	if svgWhite != "" {
+		path := filepath.Join(UI, dirname, "white")
 		err := os.MkdirAll(path, 0777)
 		if err != nil {
 			fmt.Println(err)
@@ -177,34 +187,63 @@ White:
 		}
 		successCreatingDirectory = true
 
-		x, ok := comp.Metadata["svgWhite"].(string)
-		if ok {
-			hash := md5.Sum([]byte(x))
-			hashString := hex.EncodeToString(hash[:])
-			pathsvg := hashCheckSVG[hashString]
-			if pathsvg != "" { // the image has already been loaded, point the component to that path
-				comp.Metadata["svgWhite"] = pathsvg
-				return
-			}
-			f, err := os.Create(filepath.Join(path, comp.Kind+"-"+comp.Model.DisplayName+"-white.svg"))
-			if err != nil {
-				fmt.Println(err)
-				return
-			}
-			_, err = f.WriteString(x)
-			if err != nil {
-				fmt.Println(err)
-				return
-			}
-			comp.Metadata["svgWhite"] = getRelativePathForAPI(filepath.Join(comp.Model.Name, "white", comp.Kind+"-"+comp.Model.DisplayName+"-white.svg")) //Replace the actual SVG with path to SVG
-			writeHashCheckSVG(hashString, comp.Metadata["svgWhite"].(string))
+		err = os.WriteFile(filepath.Join(path, filename+"-white.svg"), []byte(svgWhite), 0644)
+		if err != nil {
+			fmt.Println(err)
+			return
 		}
+		svgWhitePath = getRelativePathForAPI(filepath.Join(dirname, "white", filename+"-white.svg")) //Replace the actual SVG with path to SVG
+
+	}
+	if svgComplete != "" {
+		path := filepath.Join(UI, dirname, "complete")
+		err := os.MkdirAll(path, 0777)
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		successCreatingDirectory = true
+
+		err = os.WriteFile(filepath.Join(path, filename+"-complete.svg"), []byte(svgComplete), 0644)
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		svgCompletePath = getRelativePathForAPI(filepath.Join(dirname, "complete", filename+"-complete.svg")) //Replace the actual SVG with path to SVG
+
+	}
+	return
+}
+func WriteSVGsOnFileSystem(comp *component.ComponentDefinition) {
+
+	if comp.Styles != nil {
+		writeSVGHelper(
+			comp.Styles.SvgColor,
+			comp.Styles.SvgWhite,
+			comp.Styles.SvgComplete,
+			comp.Model.Name,
+			comp.Component.Kind) //Write SVG on components
+	}
+
+	if comp.Model.Metadata != nil {
+		svgComplete := ""
+		if comp.Model.Metadata.SvgComplete != nil {
+			svgComplete = *comp.Model.Metadata.SvgComplete
+		}
+		writeSVGHelper(
+			comp.Model.Metadata.SvgColor,
+			comp.Model.Metadata.SvgWhite,
+			svgComplete,
+			comp.Model.Name,
+			comp.Model.Name) //Write SVG on models
 	}
 }
 
 func DeleteSVGsFromFileSystem() {
 	for _, path := range UISVGPaths {
-		os.RemoveAll(path)
+		if err := os.RemoveAll(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			fmt.Println(err)
+		}
 	}
 }
 func getRelativePathForAPI(path string) string {
@@ -219,4 +258,305 @@ func SliceContains(elements []string, name string) bool {
 		}
 	}
 	return false
+}
+
+func GetPlatform() string {
+	// local means running Meshery Server locally
+	platform := "local"
+
+	if _, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount"); err == nil &&
+		os.Getenv("KUBERNETES_SERVICE_HOST") != "" &&
+		os.Getenv("KUBERNETES_SERVICE_PORT") != "" {
+
+		// kubernetes means running Meshery Server inside a Kubernetes cluster
+		platform = "kubernetes"
+	}
+
+	if isRunningInContainer() {
+		// docker means running Meshery Server inside a Docker container
+		platform = "docker"
+	}
+
+	return platform
+}
+
+// isRunningInContainer returns true if the process is running inside a container
+// this code is taken from https://github.com/moby/libnetwork/blob/master/drivers/bridge/setup_bridgenetfiltering.go
+func isRunningInContainer() bool {
+	_, err := os.Stat("/.dockerenv")
+	return !os.IsNotExist(err)
+}
+
+// SanitizeFileName strips any directory components and inserts a "-*"
+// temp-file wildcard before the final file extension (or appends "-*" when no
+// extension is present) for use as an os.CreateTemp pattern.
+func SanitizeFileName(fileName string) string {
+	fileName = filepath.Base(fileName)
+	if fileName == "." || fileName == ".." || fileName == string(filepath.Separator) {
+		fileName = ""
+	}
+
+	extensionIndex := strings.LastIndex(fileName, ".")
+	if extensionIndex < 0 {
+		return fileName + "-*"
+	}
+
+	return fileName[:extensionIndex] + "-*." + fileName[extensionIndex+1:]
+}
+
+func GetComponentFieldPathFromK8sFieldPath(path string) (newpath string) {
+	if strings.HasPrefix(path, "metadata.") {
+		path = strings.TrimPrefix(path, "metadata.")
+		paths := strings.Split(path, ".")
+		if len(paths) != 0 {
+			if paths[0] == "name" || paths[0] == "namespace" || paths[0] == "labels" || paths[0] == "annotations" {
+				return paths[0]
+			}
+		}
+		return
+	}
+	return fmt.Sprintf("%s.%s", "settings", path)
+}
+
+// FormatK8sMessage prunes the diff part present in the k8s response message.
+// Diff corresponds to the previous change and applied change, and doesn't contain any info which can be helpful to the user.
+// If we want we can show this in a CodeEditor component.
+func FormatK8sMessage(message string) string {
+	exp, err := regexp.Compile(`(/?[a-zA-Z]).*\n([-,+])+`)
+	if err != nil {
+		return message
+	}
+	index := exp.FindStringIndex(message)
+	if index == nil {
+		return message
+	}
+	// If index is not nil, there will always be an array of length 2.
+	// 0th index since we want the start index of matched string.
+	return message[:index[0]]
+}
+
+func MarshalAndUnmarshal[k any, v any](val k) (unmarshalledvalue v, err error) {
+	data, err := utils.Marshal(val)
+	if err != nil {
+		return
+	}
+
+	err = encoding.Unmarshal([]byte(data), &unmarshalledvalue)
+	if err != nil {
+		return
+	}
+	return
+}
+
+type JSONMap map[string]interface{}
+
+// Value converts the JSON map to a database value.
+func (j JSONMap) Value() (driver.Value, error) {
+	return json.Marshal(j)
+}
+
+// Scan converts the database value to a JSON map.
+func (j *JSONMap) Scan(value interface{}) error {
+	bytes, ok := value.([]byte)
+	if !ok {
+		return errors.New("type assertion to []byte failed")
+	}
+	return json.Unmarshal(bytes, j)
+}
+
+// ApplyFilters applies dynamic filters to the GORM query
+func ApplyFilters(query *gorm.DB, filter string, dynamicKeys []string) *gorm.DB {
+	if filter != "" {
+		filterArr := strings.Split(filter, " ")
+		filterKey := filterArr[0]
+		filterVal := strings.Join(filterArr[1:], " ")
+
+		switch filterKey {
+		case "deleted_at":
+			// Handle deleted_at filter
+			if filterVal == "Deleted" {
+				query = query.Where("deleted_at IS NOT NULL")
+			} else {
+				query = query.Where("deleted_at IS NULL")
+			}
+		default:
+			// Handle dynamic keys
+			for _, key := range dynamicKeys {
+				if filterKey == key {
+					query = query.Where(fmt.Sprintf("%s = ?", filterKey), filterVal)
+					break
+				}
+			}
+		}
+	}
+
+	return query
+}
+
+func FormatToTitleCase(s string) string {
+	c := cases.Title(language.English)
+	return c.String(s)
+}
+func ExtractFile(filePath string, destDir string) error {
+
+	if utils.IsTarGz(filePath) {
+		return utils.ExtractTarGz(destDir, filePath)
+	} else if utils.IsZip(filePath) {
+		return utils.ExtractZip(destDir, filePath)
+	}
+	return utils.ErrExtractType
+}
+func ConvertToJSONCompatible(data interface{}) interface{} {
+	switch v := data.(type) {
+	case map[interface{}]interface{}:
+		m := make(map[string]interface{})
+		for key, value := range v {
+			m[key.(string)] = ConvertToJSONCompatible(value)
+		}
+		return m
+	case []interface{}:
+		for i, item := range v {
+			v[i] = ConvertToJSONCompatible(item)
+		}
+	}
+	return data
+}
+func ReplaceSVGData(model *model.ModelDefinition) error {
+	// Function to read SVG data from file
+	readSVGData := func(path string) (string, error) {
+		path = "../../" + path
+		svgData, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		return string(svgData), nil
+	}
+
+	// Replace SVG paths with actual data in metadata
+	metadata := model.Metadata
+	if metadata.SvgColor != "" {
+		svgData, err := readSVGData(metadata.SvgColor)
+		if err == nil {
+			metadata.SvgColor = svgData
+		} else {
+			return err
+		}
+	}
+	if metadata.SvgWhite != "" {
+		svgData, err := readSVGData(metadata.SvgWhite)
+		if err == nil {
+			metadata.SvgWhite = svgData
+		} else {
+			return err
+		}
+	}
+	components, ok := model.Components.([]component.ComponentDefinition)
+	if !ok {
+		return fmt.Errorf("invalid type for Components field")
+	}
+	// Replace SVG paths with actual data in components
+	for i := range components {
+		compStyle := components[i].Styles
+		if compStyle != nil {
+			svgColor, err := readSVGData(compStyle.SvgColor)
+			if err == nil {
+				compStyle.SvgColor = svgColor
+			} else {
+				return err
+			}
+			svgWhite, err := readSVGData(compStyle.SvgWhite)
+			if err == nil {
+				compStyle.SvgWhite = svgWhite
+			} else {
+				return err
+			}
+		}
+		components[i].Styles = compStyle
+	}
+	model.Components = components
+	return nil
+}
+func CreateVersionedDirectoryForModelAndComp(version, modelName string) (string, string, error) {
+	modelLocation := filepath.Join(os.Getenv("HOME"), RegistryLocation)
+	modelDirPath := filepath.Join(modelLocation, modelName, version, DefVersion)
+	err := utils.CreateDirectory(modelDirPath)
+	if err != nil {
+		return "", "", err
+	}
+
+	compDirPath := filepath.Join(modelDirPath, "components")
+	err = utils.CreateDirectory(compDirPath)
+	return modelDirPath, compDirPath, err
+}
+func CopyDirectory(src string, dst string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		srcPath := filepath.Join(src, entry.Name())
+		dstPath := filepath.Join(dst, entry.Name())
+
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+
+		if info.IsDir() {
+			if err := os.MkdirAll(dstPath, info.Mode()); err != nil {
+				return err
+			}
+			if err := CopyDirectory(srcPath, dstPath); err != nil {
+				return err
+			}
+		} else {
+			if err := copyFile(srcPath, dstPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func copyFile(src, dst string) (err error) {
+	srcFile, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := srcFile.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+	}()
+
+	dstFile, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := dstFile.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+	}()
+
+	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		return err
+	}
+
+	// Ensure the destination file has the same permissions as the source
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	return os.Chmod(dst, srcInfo.Mode())
+}
+
+func WriteEscaped(w http.ResponseWriter, data []byte, contentType string) (int, error) {
+	if contentType == "" {
+		contentType = "text/plain; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", contentType)
+	escaped := template.HTMLEscapeString(string(data))
+	return w.Write([]byte(escaped))
 }

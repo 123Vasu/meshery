@@ -1,3 +1,12 @@
+{{- $listenerPort := 8080 -}}
+{{- with .Values.env -}}
+  {{- if .PORT -}}
+    {{- $listenerPort = int .PORT -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne $listenerPort (int .Values.service.target_port) -}}
+  {{- fail "env.PORT and service.target_port must be set to the same value: the Meshery listener, Service target, and health probes must agree on one port (env.PORT defaults to 8080)." -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -33,25 +42,43 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ .Values.service.target_port }}
               protocol: TCP
+          {{- if .Values.probe.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            initialDelaySeconds: {{ .Values.probe.startupProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probe.startupProbe.periodSeconds }}
+            failureThreshold: {{ .Values.probe.startupProbe.failureThreshold }}
+            timeoutSeconds: {{ .Values.probe.startupProbe.timeoutSeconds }}
+          {{- end }}
           {{- if .Values.probe.livenessProbe.enabled }}
           livenessProbe:
             httpGet:
-              path: /
+              path: /healthz/live
               port: http
+            initialDelaySeconds: {{ .Values.probe.livenessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probe.livenessProbe.periodSeconds }}
+            failureThreshold: {{ .Values.probe.livenessProbe.failureThreshold }}
+            timeoutSeconds: {{ .Values.probe.livenessProbe.timeoutSeconds }}
           {{- end }}
           {{- if .Values.probe.readinessProbe.enabled }}
           readinessProbe:
             httpGet:
-              path: /
+              path: /healthz/ready
               port: http
+            initialDelaySeconds: {{ .Values.probe.readinessProbe.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probe.readinessProbe.periodSeconds }}
+            failureThreshold: {{ .Values.probe.readinessProbe.failureThreshold }}
+            timeoutSeconds: {{ .Values.probe.readinessProbe.timeoutSeconds }}
           {{- end }}
           env:
           {{- if .Values.env }}
           {{- range $key, $val := .Values.env }}
           - name: {{ $key }}
-            value: {{ $val }}
+            value: {{ $val | quote }}
           {{- end }}
           {{- end }}
           resources:
@@ -68,3 +95,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
     {{- end }}
+

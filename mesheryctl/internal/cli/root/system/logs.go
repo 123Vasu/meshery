@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,22 +16,22 @@ package system
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
+	"sync"
 
 	"github.com/pkg/errors"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	mesheryctlflags "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/flags"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 
-	meshkitkube "github.com/layer5io/meshkit/utils/kubernetes"
-	log "github.com/sirupsen/logrus"
+	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
 	apiCorev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -47,29 +47,81 @@ func IsPodRequired(requiredPods []string, pod string) bool {
 	return false
 }
 
+func printLogs(logs string, source string) {
+	for _, logMsg := range strings.Split(logs, "\n") {
+		logStr := fmt.Sprintf("%s\t|\t%s", source, logMsg)
+
+		utils.Log.Info(logStr)
+	}
+}
+
+// printLogStream buffers across reads so a stream read boundary does not split a log line.
+func printLogStream(stream io.Reader, source string) error {
+	reader := bufio.NewReader(stream)
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			printLogs(strings.TrimSuffix(line, "\n"), source)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// streamPodLogs opens the log stream of a container in a pod. The request is
+// bound to ctx: cancelling ctx aborts it, including any read still pending on
+// a followed stream.
+func streamPodLogs(ctx context.Context, client kubernetes.Interface, namespace, podName string, opts *apiCorev1.PodLogOptions) (io.ReadCloser, error) {
+	return client.CoreV1().Pods(namespace).GetLogs(podName, opts).Stream(ctx)
+}
+
+func formatLogSource(podName, containerName string) string {
+	return fmt.Sprintf("%s/%s", podName, containerName)
+}
+
+type cmdSystemLogsFlags struct {
+	Follow bool `json:"follow" validate:"boolean"`
+}
+
+var systemLogsFlags cmdSystemLogsFlags
+
 // logsCmd represents the logs command
 var logsCmd = &cobra.Command{
-	Use:   "logs",
+	Use:   "logs [component...]",
 	Short: "Print logs",
-	Long: `Print history of Meshery's logs and begin tailing them.
+	Long: `Print existing Meshery logs. Use --follow to continue streaming new log entries.
 
-It also shows the logs of a specific component.`,
+Pass a component name to print only that component's logs.
+If a component name matches multiple Kubernetes pods, use the full pod name.`,
 	Args: cobra.ArbitraryArgs,
 	Example: `
-// Starts tailing Meshery server debug logs (works with components also)
-mesheryctl system logs --verbose
-mesheryctl system logs meshery-istio
+// Print existing Meshery logs
+mesheryctl system logs
+
+// Continue streaming new log entries (works with components also)
+mesheryctl system logs --follow
+
+// Print existing logs for the named component, for example on a default Docker installation
+mesheryctl system logs meshery
 	`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
+
+		if err := mesheryctlflags.ValidateCmdFlags(cmd, &systemLogsFlags); err != nil {
+			return err
+		}
 		//Check prerequisite
 		hcOptions := &HealthCheckOptions{
 			IsPreRunE:  true,
 			PrintLogs:  false,
-			Subcommand: cmd.Use,
+			Subcommand: cmd.Name(),
 		}
 		hc, err := NewHealthChecker(hcOptions)
 		if err != nil {
-			return errors.Wrapf(err, "failed to initialize healthchecker")
+			return ErrHealthCheckFailed(err)
 		}
 		// execute healthchecks
 		err = hc.RunPreflightHealthChecks()
@@ -84,62 +136,50 @@ mesheryctl system logs meshery-istio
 		// Get viper instance used for context
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			return errors.Wrap(err, "error processing config")
+			return err
 		}
 		// get the platform, channel and the version of the current context
 		// if a temp context is set using the -c flag, use it as the current context
 		if tempContext != "" {
 			err = mctlCfg.SetCurrentContext(tempContext)
 			if err != nil {
-				return errors.Wrap(err, "failed to set temporary context")
+				return ErrSetCurrentContext(err)
 			}
 		}
 
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
-			return err
+			return ErrGetCurrentContext(err)
 		}
 
 		currPlatform := currCtx.GetPlatform()
 
 		// switch statement for multiple platform
 		switch currPlatform {
-		case "docker":
+		case platformDocker:
 			ok, err := utils.AreMesheryComponentsRunning(currPlatform)
 			if err != nil {
 				return err
 			}
 			if !ok {
-				log.Error("No logs to show. Meshery is not running.")
-				return nil
+				return utils.ErrMesheryServerNotRunning(currPlatform)
 			}
-			log.Info("Starting Meshery logging...")
+			utils.Log.Info("Starting Meshery logging...")
 
 			if _, err := os.Stat(utils.DockerComposeFile); os.IsNotExist(err) {
-				log.Errorf("%s does not exists", utils.DockerComposeFile)
-				log.Info("run \"mesheryctl system start\" again to download and generate docker-compose based on your context")
-				return nil
+				return utils.ErrDockerComposeFileMissing(err)
 			}
 
-			cmdlog := exec.Command("docker-compose", "-f", utils.DockerComposeFile, "logs", "-f")
-
-			cmdReader, err := cmdlog.StdoutPipe()
+			// Use compose library instead of exec.Command
+			composeClient, err := utils.NewComposeClient()
 			if err != nil {
-				return errors.Wrap(err, utils.SystemError("failed to create stdout pipe"))
+				return utils.ErrDockerComposeClient(err)
 			}
-			scanner := bufio.NewScanner(cmdReader)
-			go func() {
-				for scanner.Scan() {
-					fmt.Println(scanner.Text())
-				}
-			}()
-			if err := cmdlog.Start(); err != nil {
-				return errors.Wrap(err, utils.SystemError("failed start logger"))
+
+			if err := composeClient.Logs(cmd.Context(), utils.DockerComposeFile, systemLogsFlags.Follow, os.Stdout, args...); err != nil {
+				return errors.Wrap(err, utils.SystemError("failed to get logs"))
 			}
-			if err := cmdlog.Wait(); err != nil {
-				return errors.Wrap(err, utils.SystemError("failed to wait for exec process"))
-			}
-		case "kubernetes":
+		case platformKubernetes:
 			// if the platform is kubernetes, use kubernetes go-client to
 			// display pod status in the MesheryNamespace
 
@@ -148,8 +188,7 @@ mesheryctl system logs meshery-istio
 				return err
 			}
 			if !ok {
-				log.Error("No logs to show. Meshery is not running.")
-				return nil
+				return utils.ErrMesheryServerNotRunning(currPlatform)
 			}
 
 			// create an kubernetes client
@@ -159,29 +198,37 @@ mesheryctl system logs meshery-istio
 				return err
 			}
 
+			// Get and display current context
+			currentContext, err := utils.GetCurrentK8sContext(client)
+			if err != nil {
+				utils.Log.Warn(err)
+			} else {
+				utils.Log.Info("Using Kubernetes context: ", currentContext)
+			}
+
 			// List the pods in the MesheryNamespace
 			podList, err := utils.GetPodList(client, utils.MesheryNamespace)
-			availablePods := podList.Items
-
 			if err != nil {
 				return err
 			}
 
-			var data []string
-			var requiredPods []string
+			availablePods := podList.Items
+
+			requiredPodsMap := make(map[string]string)
 
 			// If the user specified logs from any particular pods, then show only that
 			if len(args) > 0 {
 				// Get the actual pod names even when the user specifes incomplete pod names
-				requiredPods, err = utils.GetRequiredPods(args, availablePods)
-
+				requiredPodsMap, err = utils.GetRequiredPods(args, availablePods)
 				// error when the specified pod is invalid
 				if err != nil {
 					return err
 				}
 			}
 
-			log.Info("Starting Meshery logging...")
+			utils.Log.Info("Starting Meshery logging...")
+			wg := &sync.WaitGroup{}
+
 			// List all the pods similar to kubectl get pods -n MesheryNamespace
 			for _, pod := range podList.Items {
 
@@ -189,8 +236,9 @@ mesheryctl system logs meshery-istio
 				name := pod.GetName()
 
 				// Only print the logs from the required pods
-				if len(requiredPods) > 0 {
-					if !IsPodRequired(requiredPods, name) {
+				if len(requiredPodsMap) > 0 {
+					_, ok := requiredPodsMap[name]
+					if !ok {
 						continue
 					}
 				}
@@ -202,37 +250,39 @@ mesheryctl system logs meshery-istio
 					// Get the logs from a container within the pod
 					podLogOpts := apiCorev1.PodLogOptions{
 						Container: containerName,
+						Follow:    systemLogsFlags.Follow,
 					}
 
-					req := client.KubeClient.CoreV1().Pods(utils.MesheryNamespace).GetLogs(name, &podLogOpts)
-
-					logs, err := req.Stream(context.TODO())
+					logs, err := streamPodLogs(cmd.Context(), client.KubeClient, utils.MesheryNamespace, name, &podLogOpts)
 					if err != nil {
 						return err
 					}
-					defer logs.Close()
-
-					buf := new(bytes.Buffer)
-					_, err = io.Copy(buf, logs)
-					if err != nil {
-						return fmt.Errorf("error in copy information from logs to buf")
+					if !systemLogsFlags.Follow {
+						logBuf, err := io.ReadAll(logs)
+						_ = logs.Close()
+						if err != nil {
+							return utils.ErrReadResponseBody(err)
+						}
+						printLogs(string(logBuf), formatLogSource(name, containerName))
+					} else {
+						wg.Add(1)
+						go func(stream io.ReadCloser, source string) {
+							defer wg.Done()
+							defer func() { _ = stream.Close() }()
+							// A cancelled command context ends the stream; it is not a failure.
+							if err := printLogStream(stream, source); err != nil && !errors.Is(err, context.Canceled) {
+								utils.Log.Errorf("error occurred while processing logs %v", err)
+							}
+						}(logs, formatLogSource(name, containerName))
 					}
-
-					// Append this to data to be printed
-					for _, str := range strings.Split(buf.String(), "\n") {
-						data = append(data, fmt.Sprintf("%s\t|\t%s", name, str))
-					}
-					data = append(data, "\n")
 				}
 			}
-
-			// Print the data
-			for _, str := range data {
-				log.Print(str)
-			}
-
+			wg.Wait()
 		}
-
 		return nil
 	},
+}
+
+func init() {
+	logsCmd.Flags().BoolVarP(&systemLogsFlags.Follow, "follow", "f", false, "(Optional) Follow the stream of the Meshery's logs. Defaults to false.")
 }

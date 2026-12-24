@@ -1,38 +1,43 @@
 package model
 
 import (
-	"github.com/layer5io/meshkit/errors"
+	"github.com/meshery/meshkit/errors"
 )
 
+// Please reference the following before contributing an error code:
+// https://docs.meshery.io/project/contributing/contributing-error
+// https://github.com/meshery/meshkit/blob/master/errors/errors.go
 const (
-	ErrInvalidRequestCode                       = "1000"
-	ErrNilClientCode                            = "1001"
-	ErrCreateDataCode                           = "1002"
-	ErrQueryCode                                = "1003"
-	ErrMeshsyncSubscriptionCode                 = "1004"
-	ErrOperatorSubscriptionCode                 = "1005"
-	ErrAddonSubscriptionCode                    = "1006"
-	ErrControlPlaneSubscriptionCode             = "1007"
-	ErrMesheryClientCode                        = "1008"
-	ErrSubscribeChannelCode                     = "1009"
-	ErrPublishBrokerCode                        = "1010"
-	ErrNoMeshSyncCode                           = "1011"
-	ErrNoExternalEndpointCode                   = "1012"
-	ErrApplyHelmChartCode                       = "2155"
-	ErrMesheryControllersStatusSubscriptionCode = "2239"
-	ErrMeshSyncEventsSubscriptionCode           = "2240"
+	ErrNilClientCode                            = "meshery-server-1170"
+	ErrCreateDataCode                           = "meshery-server-1171"
+	ErrQueryCode                                = "meshery-server-1172"
+	ErrMeshsyncSubscriptionCode                 = "meshery-server-1173"
+	ErrMesheryClientCode                        = "meshery-server-1174"
+	ErrPublishBrokerCode                        = "meshery-server-1176"
+	ErrEmptyHandlerCode                         = "meshery-server-1177"
+	ErrApplyHelmChartCode                       = "meshery-server-1178"
+	ErrMesheryControllersStatusSubscriptionCode = "meshery-server-1179"
+	ErrMeshSyncEventsSubscriptionCode           = "meshery-server-1180"
+	ErrMesheryClientNilCode                     = "meshery-server-1181"
+	ErrUpdateDataCode                           = "meshery-server-1182"
+	ErrDeleteDataCode                           = "meshery-server-1183"
+
+	// Retired along with the MeshSync queue subscription in SubscribeToBroker,
+	// which forwarded into a channel nothing created or read. Error codes are
+	// stable identifiers, so do not reuse 1175 for new errors.
 )
 
 var (
-	ErrEmptyHandler = errors.New(ErrNoMeshSyncCode, errors.Alert, []string{"Database handler not initialized"}, []string{"Meshery Database handler is not accessible to perform operations"}, []string{"Meshery Database is crashed or not reachable"}, []string{"Restart Meshery Server", "Please check if Meshery server is accessible to the Database"})
+	ErrEmptyHandler     = errors.New(ErrEmptyHandlerCode, errors.Alert, []string{"Database handler not initialized"}, []string{"Meshery Database handler is not accessible to perform operations"}, []string{"Meshery Database is crashed or not reachable"}, []string{"Restart Meshery Server", "Please check if Meshery server is accessible to the Database"})
+	ErrMesheryClientNil = errors.New(ErrMesheryClientNilCode, errors.Alert, []string{"Meshery kubernetes client not initialized"}, []string{"Kubernetes config is not initialized with Meshery 2"}, []string{}, []string{"Upload your kubernetes config via the settings dashboard. If uploaded, wait for a minute for it to get initialized"})
 )
 
 func ErrMeshSyncEventsSubscription(err error) error {
-	return errors.New(ErrMeshSyncEventsSubscriptionCode, errors.Alert, []string{"Could not create MeshSync events subcription", err.Error()}, []string{"Meshery controller handlers may not be available"}, []string{""}, []string{"Make sure the controllers are deployed and their handlers are configured"})
+	return errors.New(ErrMeshSyncEventsSubscriptionCode, errors.None, []string{"Could not create MeshSync events subscription", err.Error()}, []string{"Meshery controller handlers may not be available"}, []string{""}, []string{"Make sure the controllers are deployed and their handlers are configured"})
 }
 
 func ErrMesheryControllersStatusSubscription(err error) error {
-	return errors.New(ErrMesheryControllersStatusSubscriptionCode, errors.Alert, []string{"Could not create meshery controllers status subcription", err.Error()}, []string{"Meshery controller handlers may not be available"}, []string{""}, []string{"Make sure the controllers are deployed and their handlers are configured"})
+	return errors.New(ErrMesheryControllersStatusSubscriptionCode, errors.None, []string{"Could not create meshery controllers status subscription", err.Error()}, []string{"Meshery controller handlers may not be available"}, []string{""}, []string{"Make sure the controllers are deployed and their handlers are configured"})
 }
 
 func ErrCreateData(err error) error {
@@ -40,11 +45,11 @@ func ErrCreateData(err error) error {
 }
 
 func ErrUpdateData(err error) error {
-	return errors.New(ErrCreateDataCode, errors.Alert, []string{"Error while updating meshsync data", err.Error()}, []string{"Unable to update MeshSync data to the Meshery Database"}, []string{"Meshery Database is crashed or not reachable"}, []string{"Restart Meshery Server", "Please check if Meshery server is accessible to the Database"})
+	return errors.New(ErrUpdateDataCode, errors.Alert, []string{"Error while updating meshsync data", err.Error()}, []string{"Unable to update MeshSync data to the Meshery Database"}, []string{"Meshery Database is crashed or not reachable"}, []string{"Restart Meshery Server", "Please check if Meshery server is accessible to the Database"})
 }
 
 func ErrDeleteData(err error) error {
-	return errors.New(ErrCreateDataCode, errors.Alert, []string{"Error while deleting meshsync data", err.Error()}, []string{"Unable to read MeshSync data to the Meshery Database"}, []string{"Meshery Database is crashed or not reachable"}, []string{"Restart Meshery Server", "Please check if Meshery server is accessible to the Database"})
+	return errors.New(ErrDeleteDataCode, errors.Alert, []string{"Error while deleting meshsync data", err.Error()}, []string{"Unable to read MeshSync data to the Meshery Database"}, []string{"Meshery Database is crashed or not reachable"}, []string{"Restart Meshery Server", "Please check if Meshery server is accessible to the Database"})
 }
 
 func ErrQuery(err error) error {
@@ -55,19 +60,12 @@ func ErrMeshsyncSubscription(err error) error {
 	return errors.New(ErrMeshsyncSubscriptionCode, errors.Alert, []string{"MeshSync Subscription failed", err.Error()}, []string{"GraphQL subscription for MeshSync stopped"}, []string{"Could be a network issue"}, []string{"Check if meshery server is reachable from the browser"})
 }
 
-func ErrSubscribeChannel(err error) error {
-	return errors.New(ErrSubscribeChannelCode, errors.Alert, []string{"Unable to subscribe to channel", err.Error()}, []string{"Unable to create a broker subscription"}, []string{"Could be a network issue", "Meshery Broker could have crashed"}, []string{"Check if Meshery Broker is reachable from Meshery Server", "Check if Meshery Broker is up and running inside the configured cluster"})
-}
-
 func ErrPublishBroker(err error) error {
 	return errors.New(ErrPublishBrokerCode, errors.Alert, []string{"Unable to publish to broker", err.Error()}, []string{"Unable to create a broker publisher"}, []string{"Could be a network issue", "Meshery Broker could have crashed"}, []string{"Check if Meshery Broker is reachable from Meshery Server", "Check if Meshery Broker is up and running inside the configured cluster"})
 }
 
 func ErrMesheryClient(err error) error {
-	if err != nil {
-		return errors.New(ErrMesheryClientCode, errors.Alert, []string{"Meshery kubernetes client not initialized", err.Error()}, []string{"Kubernetes config is not initialized with Meshery 1"}, []string{}, []string{"Upload your kubernetes config via the settings dashboard. If uploaded, wait for a minute for it to get initialized"})
-	}
-	return errors.New(ErrMesheryClientCode, errors.Alert, []string{"Meshery kubernetes client not initialized"}, []string{"Kubernetes config is not initialized with Meshery 2"}, []string{}, []string{"Upload your kubernetes config via the settings dashboard. If uploaded, wait for a minute for it to get initialized"})
+	return errors.New(ErrMesheryClientCode, errors.Alert, []string{"Meshery kubernetes client not initialized", err.Error()}, []string{"Kubernetes config is not initialized with Meshery 1"}, []string{}, []string{"Upload your kubernetes config via the settings dashboard. If uploaded, wait for a minute for it to get initialized"})
 }
 
 // ErrApplyHelmChart is the error which occurs while applying helm chart

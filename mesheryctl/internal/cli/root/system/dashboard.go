@@ -1,3 +1,17 @@
+// Copyright Meshery Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package system
 
 import (
@@ -9,27 +23,30 @@ import (
 	"os/signal"
 	"time"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
-	meshkitutils "github.com/layer5io/meshkit/utils"
-	meshkitkube "github.com/layer5io/meshkit/utils/kubernetes"
-	"github.com/pkg/errors"
-	log "github.com/sirupsen/logrus"
+	mesheryctlflags "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/flags"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
+	meshkitutils "github.com/meshery/meshkit/utils"
+	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
-var (
-	// runPortForward is used for port-forwarding Meshery UI via `system dashboard`
-	runPortForward bool
-)
+// cmdDashboardFlags holds the flag values for the dashboard command.
+type cmdDashboardFlags struct {
+	PortForward bool `json:"port-forward" validate:"boolean"`
+	Port        int  `json:"port" validate:"omitempty"`
+	SkipBrowser bool `json:"skip-browser" validate:"boolean"`
+}
+
+var dashboardCmdFlags cmdDashboardFlags
 
 // dashboardOptions holds values for command line flags that apply to the dashboard
 // command.
 type dashboardOptions struct {
-	host    string
-	port    int
-	podPort int
+	host    string // Host on which server is running inside the pod
+	port    int    // The default port on which Meshery service is listening
+	podPort int    // Port on which server is running inside the pod
 }
 
 // newDashboardOptions initializes dashboard options with default
@@ -46,30 +63,58 @@ func newDashboardOptions() *dashboardOptions {
 	}
 }
 
+var dashboardUsageMsg = "Usage: mesheryctl system dashboard [flags]\nRun 'mesheryctl system dashboard --help' to see detailed help message"
+
 var dashboardCmd = &cobra.Command{
 	Use:   "dashboard",
 	Short: "Open Meshery UI in browser.",
-	Args:  cobra.NoArgs,
+	Long: `Open Meshery UI in browser.
+	Find more information at: https://docs.meshery.io/reference/mesheryctl/system/dashboard`,
+	Args: func(_ *cobra.Command, args []string) error {
+		if len(args) != 0 {
+			return utils.ErrInvalidArgument(fmt.Errorf("unexpected argument(s)\n\n%s", dashboardUsageMsg))
+		}
+		return nil
+	},
 	Example: `
 // Open Meshery UI in browser
 mesheryctl system dashboard
 
 // Open Meshery UI in browser and use port-forwarding (if default port is taken already)
 mesheryctl system dashboard --port-forward
-	`,
+
+// Open Meshery UI in browser and use port-forwarding, listen on port 9081 locally, forwarding traffic to meshery server in the pod
+mesheryctl system dashboard --port-forward -p 9081
+
+// (optional) skip opening of MesheryUI in browser.
+mesheryctl system dashboard --skip-browser
+
+Note: Meshery's web-based user interface is embedded in Meshery Server and is available as soon as Meshery starts. The location and port that Meshery UI is exposed varies depending upon your mode of deployment. See accessing \"Meshery UI\" for additional deployment-specific options: https://docs.meshery.io/installation/accessing-meshery-ui.`,
+
 	PreRunE: func(cmd *cobra.Command, args []string) error {
+		// validate flags
+		if err := mesheryctlflags.ValidateCmdFlags(cmd, &dashboardCmdFlags); err != nil {
+			return err
+		}
 		// check if meshery is running or not
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			return errors.Wrap(err, "error processing config")
+			return err
+		}
+		// if a temp context is set using the -c flag, use it as the current context
+		if err := mctlCfg.SetCurrentContext(tempContext); err != nil {
+			return ErrGetCurrentContext(err)
 		}
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
+			return ErrGetCurrentContext(err)
+		}
+		running, err := utils.IsMesheryRunning(currCtx)
+		if err != nil {
 			return err
 		}
-		running, _ := utils.IsMesheryRunning(currCtx.GetPlatform())
 		if !running {
-			return errors.New(`meshery server is not running. run "mesheryctl system start" to start meshery`)
+			return utils.ErrMesheryServerNotRunning(currCtx.GetPlatform())
 		}
 
 		return nil
@@ -77,57 +122,70 @@ mesheryctl system dashboard --port-forward
 	RunE: func(cmd *cobra.Command, args []string) error {
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			return errors.Wrap(err, "error processing config")
+			return err
+		}
+		// if a temp context is set using the -c flag, use it as the current context
+		if err := mctlCfg.SetCurrentContext(tempContext); err != nil {
+			return ErrGetCurrentContext(err)
 		}
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
-			return err
+			return ErrGetCurrentContext(err)
 		}
-		log.Debug("Fetching Meshery-UI endpoint")
-
+		utils.Log.Debugf("Fetching Meshery-UI endpoint for platform: %s", currCtx.GetPlatform())
 		switch currCtx.GetPlatform() {
-		case "docker":
-			break
-		case "kubernetes":
+		case platformDocker:
+			if dashboardCmdFlags.PortForward {
+				utils.Log.Warn(fmt.Errorf("--port-forward is not supported using Docker as Meshery's deployment platform"))
+			}
+		case platformKubernetes:
 			client, err := meshkitkube.New([]byte(""))
 			if err != nil {
 				return err
 			}
 
 			// Run port forwarding for accessing Meshery UI
-			if runPortForward {
+			if dashboardCmdFlags.PortForward {
 				options := newDashboardOptions()
 
 				signals := make(chan os.Signal, 1)
 				signal.Notify(signals, os.Interrupt)
 				defer signal.Stop(signals)
 
-				// get a free port number to bind port-forwarding
-				port, err := utils.GetEphemeralPort()
-				if err != nil {
-					return ErrFailedGetEphemeralPort(err)
-				}
-
 				portforward, err := utils.NewPortForward(
-					cmd.Context(),
+					commandContext(cmd),
 					client,
 					utils.MesheryNamespace,
 					"meshery",
 					options.host,
-					port,
+					dashboardCmdFlags.Port,
 					options.podPort,
 					false,
 				)
 				if err != nil {
 					return ErrInitPortForward(err)
-
 				}
 
 				if err = portforward.Init(); err != nil {
-					// TODO: consider falling back to an ephemeral port if defaultPort is taken
-					return ErrRunPortForward(err)
+					if !utils.IsPortBusyError(err) || cmd.Flags().Changed("port") {
+						return ErrRunPortForward(err)
+					}
+					requestedPort := dashboardCmdFlags.Port
+					utils.Log.Warnf("Default port %d is already in use. Falling back to an available port...", requestedPort)
+					utils.Log.Debugf("Port-forward listener error: %v", err)
+					portforward, err = utils.NewPortForward(
+						commandContext(cmd), client, utils.MesheryNamespace, "meshery",
+						options.host, 0, options.podPort, false,
+					)
+					if err != nil {
+						return ErrInitPortForward(err)
+					}
+					if err = portforward.Init(); err != nil {
+						return ErrRunPortForward(err)
+					}
+					utils.Log.Infof("Using ephemeral port %d instead of requested port %d", portforward.LocalPort(), requestedPort)
 				}
-				log.Info("Starting Port-forwarding for Meshery UI")
+				utils.Log.Info("Port-forwarding for Meshery UI...")
 
 				mesheryURL := portforward.URLFor("")
 
@@ -145,32 +203,22 @@ mesheryctl system dashboard --port-forward
 						}
 					}
 				}()
-				log.Info(fmt.Sprintf("Forwarding ports %v -> %v", options.podPort, port))
-				log.Info("Meshery UI available at: ", mesheryURL)
-				log.Info("Opening Meshery UI in the default browser.")
-				err = utils.NavigateToBrowser(mesheryURL)
-				if err != nil {
-					log.Warn("Failed to open Meshery in browser, please point your browser to " + currCtx.GetEndpoint() + " to access Meshery.")
-				}
+				utils.Log.Infof("Forwarding port %v -> %v", options.podPort, portforward.LocalPort())
+				openMesheryUI(mesheryURL, "")
 
 				<-portforward.GetStop()
 				return nil
 			}
 
 			var mesheryEndpoint string
-			var endpoint *meshkitutils.Endpoint
-			clientset := client.KubeClient
-			var opts meshkitkube.ServiceOptions
-			opts.Name = "meshery"
-			opts.Namespace = utils.MesheryNamespace
-			opts.APIServerURL = client.RestConfig.Host
-
-			endpoint, err = meshkitkube.GetServiceEndpoint(context.TODO(), clientset, &opts)
+			endpoint, err := utils.GetMesheryEndpoint(commandContext(cmd), client)
 			if err != nil {
-				return err
+				utils.Log.Debugf("Error while GetMesheryEndpoint\n- Endpoint: %v\n- Error: %v", endpoint, err)
+				return err //the func return a meshkit error
 			}
 
 			mesheryEndpoint = fmt.Sprintf("%s://%s:%d", utils.EndpointProtocol, endpoint.Internal.Address, endpoint.Internal.Port)
+			utils.Log.Debugf("Set Meshery Endpoint: %s", mesheryEndpoint)
 			currCtx.SetEndpoint(mesheryEndpoint)
 			if !meshkitutils.TcpCheck(&meshkitutils.HostPort{
 				Address: endpoint.Internal.Address,
@@ -181,7 +229,7 @@ mesheryctl system dashboard --port-forward
 					Address: endpoint.External.Address,
 					Port:    endpoint.External.Port,
 				}, nil) {
-					u, _ := url.Parse(opts.APIServerURL)
+					u, _ := url.Parse(client.RestConfig.Host)
 					if meshkitutils.TcpCheck(&meshkitutils.HostPort{
 						Address: u.Hostname(),
 						Port:    endpoint.External.Port,
@@ -193,7 +241,7 @@ mesheryctl system dashboard --port-forward
 			}
 
 			if err == nil {
-				err = config.UpdateContextInConfig(viper.GetViper(), currCtx, mctlCfg.GetCurrentContextName())
+				err = config.UpdateContextInConfig(currCtx, mctlCfg.GetCurrentContextName())
 				if err != nil {
 					return err
 				}
@@ -201,30 +249,58 @@ mesheryctl system dashboard --port-forward
 
 		}
 
-		if !skipBrowserFlag {
-			log.Info("Opening Meshery (" + currCtx.GetEndpoint() + ") in browser.")
-			err = utils.NavigateToBrowser(currCtx.GetEndpoint())
-			if err != nil {
-				log.Warn("Failed to open Meshery in your browser, please point your browser to " + currCtx.GetEndpoint() + " to access Meshery.")
-			}
-		} else {
-			log.Info("Meshery UI available at: ", currCtx.GetEndpoint())
-		}
+		openMesheryUI(currCtx.GetEndpoint(), "\n\nOr run `mesheryctl system dashboard --port-forward` to access Meshery UI via port-forwarding.")
 
 		return nil
 	},
 }
 
-// keepConnectionAlive to stop being timed out with port forwarding
-func keepConnectionAlive(url string) {
-	_, err := http.Get(url)
-	if err != nil {
-		log.Debugf("connection request failed %v", err)
+// commandContext returns cmd.Context() when available, falling back to
+// context.Background() for internal callers such as `system start` that
+// invoke RunE without a Cobra command or initialized context.
+func commandContext(cmd *cobra.Command) context.Context {
+	if cmd != nil && cmd.Context() != nil {
+		return cmd.Context()
 	}
-	log.Debugf("connection request success")
+	return context.Background()
+}
+
+// keepConnectionAlive sends a periodic HTTP GET request to prevent port-forwarding timeouts and ensures the response body is safely closed.
+func keepConnectionAlive(url string) {
+	resp, err := http.Get(url)
+	if err != nil {
+		if utils.Log != nil {
+			utils.Log.Debugf("connection request failed %v", err)
+		}
+		return
+	}
+	defer utils.SafeClose(resp.Body)
+	if utils.Log != nil {
+		utils.Log.Debug("connection request success")
+	}
+}
+
+// navigateToBrowser opens a URL in the default browser. Tests replace it.
+var navigateToBrowser = utils.NavigateToBrowser
+
+// openMesheryUI opens the Meshery UI at mesheryURL in the default browser,
+// unless --skip-browser is set, and tells the user where to find it either
+// way. hint is added to the message shown when the browser can't be opened.
+func openMesheryUI(mesheryURL, hint string) {
+	if dashboardCmdFlags.SkipBrowser {
+		utils.Log.Infof("Meshery UI available at: %s", mesheryURL)
+		return
+	}
+
+	utils.Log.Infof("Opening Meshery UI in browser at %s", mesheryURL)
+	if err := navigateToBrowser(mesheryURL); err != nil {
+		utils.Log.Warnf("Failed to open Meshery UI in your browser, please point your browser to %s to access Meshery UI.%s", mesheryURL, hint)
+	}
 }
 
 func init() {
-	dashboardCmd.Flags().BoolVarP(&runPortForward, "port-forward", "", false, "(optional) Use port forwarding to access Meshery UI")
-	dashboardCmd.Flags().BoolVarP(&skipBrowserFlag, "skip-browser", "", false, "(optional) skip opening of MesheryUI in browser.")
+	dashboardCmd.Flags().BoolVarP(&dashboardCmdFlags.PortForward, "port-forward", "", false, "(optional) Use port forwarding to access Meshery UI")
+	dashboardCmd.Flags().IntVarP(&dashboardCmdFlags.Port, "port", "p", 9081, "(optional) Local port for forwarding to the server in the Pod. If the default port is in use and --port is not specified, an available port is chosen.")
+
+	dashboardCmd.Flags().BoolVarP(&dashboardCmdFlags.SkipBrowser, "skip-browser", "", false, "(optional) skip opening of MesheryUI in browser.")
 }

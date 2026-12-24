@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,11 +20,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/constants"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
-	"github.com/layer5io/meshery/server/handlers"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/constants"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
+	"github.com/meshery/meshery/server/models"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -34,45 +35,57 @@ var (
 	mctlCfg *config.MesheryCtlConfig
 )
 
+var linkDoc = map[string]string{
+	"link":    "![version-usage](../../images/version.png)",
+	"caption": "Usage of mesheryctl version",
+}
+
+var versionUsageMsg = "Usage: mesheryctl version [flags]\nRun 'mesheryctl version --help' to see detailed help message"
+
 // versionCmd represents the version command
 var versionCmd = &cobra.Command{
 	Use:   "version",
-	Short: "Version of mesheryctl",
+	Short: "Show Meshery CLI and Server versions",
 	Long:  `Version of Meshery command line client - mesheryctl.`,
 	Example: `
 // To view the current version and SHA of release binary of mesheryctl client 
 mesheryctl version
-
-! Refer below image link for usage
-* Usage of mesheryctl version
-# ![version-usage](/assets/img/mesheryctl/version.png)
 	`,
+	Annotations: linkDoc,
+	Args: func(_ *cobra.Command, args []string) error {
+		if len(args) != 0 {
+			return utils.ErrInvalidArgument(fmt.Errorf("this command does not accept positional arguments\n\n%s", versionUsageMsg))
+		}
+		return nil
+	},
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		var err error
 		mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
 			// get the currCtx
 			utils.Log.Error(ErrProcessingConfig(err))
-			userResponse := false
-			userResponse = utils.AskForConfirmation("Looks like you are using an outdated config file. Do you want to generate a new config file?")
+			userResponse, promptErr := utils.AskForConfirmation("Looks like you are using an outdated config file. Do you want to generate a new config file?")
+			if promptErr != nil {
+				return promptErr
+			}
 			if userResponse {
 				utils.BackupConfigFile(utils.DefaultConfigPath)
 				// Create config file if not present in meshery folder
 				err = utils.CreateConfigFile()
 				if err != nil {
-					utils.Log.Error(ErrCreatingConfigFile)
+					return ErrCreatingConfigFile
 				}
 
 				// Add Token to context file
 				err = config.AddTokenToConfig(utils.TemplateToken, utils.DefaultConfigPath)
 				if err != nil {
-					utils.Log.Error(ErrAddingTokenToConfig)
+					return ErrAddingTokenToConfig
 				}
 
 				// Add Context to context file
 				err = config.AddContextToConfig("local", utils.TemplateContext, utils.DefaultConfigPath, true, false)
 				if err != nil {
-					utils.Log.Error(ErrAddingContextToConfig)
+					return ErrAddingContextToConfig
 				}
 
 				utils.Log.Info(
@@ -82,7 +95,7 @@ mesheryctl version
 
 				mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
 				if err != nil {
-					utils.Log.Error(ErrUnmarshallingConfigFile)
+					return ErrUnmarshallingConfigFile
 				}
 				currCtx, err := mctlCfg.GetCurrentContext()
 				if err != nil {
@@ -94,7 +107,7 @@ mesheryctl version
 				}
 				return nil
 			}
-			return handlers.ErrUnmarshal(errors.New("invalid config file, encountered error processing json"), "meshconfig")
+			return models.ErrUnmarshal(errors.New("invalid config file, encountered error processing json"), "meshconfig")
 		}
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
@@ -111,6 +124,7 @@ mesheryctl version
 		url := mctlCfg.GetBaseMesheryURL()
 		build := constants.GetMesheryctlVersion()
 		commitsha := constants.GetMesheryctlCommitsha()
+		defer utils.CheckMesheryctlClientVersion(build)
 
 		version := config.Version{
 			Build:          "unavailable",
@@ -123,55 +137,49 @@ mesheryctl version
 
 		req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/system/version", url), nil)
 		if err != nil {
-			utils.PrintToTable(header, rows)
+			utils.PrintToTable(header, rows, nil)
 			utils.Log.Error(ErrGettingRequestContext(err))
 			return
 		}
 
-		defer checkMesheryctlClientVersion(build)
-		client := &http.Client{}
+		client := &http.Client{Timeout: 10 * time.Second}
 		resp, err := client.Do(req)
 
 		if err != nil {
-			utils.PrintToTable(header, rows)
-			utils.Log.Error(ErrConnectingToServer(err))
+
+			// resp is nil here except when CheckRedirect fails, and in that
+			// case net/http has already closed resp.Body for us — see the
+			// (Client).Do docs — so there is nothing left to close.
+
+			utils.PrintToTable(header, rows, nil)
+			utils.Log.Warn(ErrConnectingToServer(err))
 			return
 		}
 
-		// needs multiple defer as Body.Close needs a valid response
-		defer resp.Body.Close()
+		defer utils.SafeClose(resp.Body)
+
+		if resp.StatusCode != http.StatusOK {
+			utils.PrintToTable(header, rows, nil)
+			utils.Log.Error(utils.ErrResponseStatus(resp.StatusCode))
+			return
+		}
+
 		data, err := io.ReadAll(resp.Body)
 		if err != nil {
-			utils.PrintToTable(header, rows)
-			utils.Log.Error(ErrInvalidAPIResponse(err))
+			utils.PrintToTable(header, rows, nil)
+			utils.Log.Error(utils.ErrInvalidAPIResponse(err))
 			return
 		}
 
 		err = json.Unmarshal(data, &version)
 		if err != nil {
-			utils.PrintToTable(header, rows)
+			utils.PrintToTable(header, rows, nil)
 			utils.Log.Error(ErrUnmarshallingAPIData(err))
 			return
 		}
+
 		rows[1][1] = version.GetBuild()
 		rows[1][2] = version.GetCommitSHA()
-		utils.PrintToTable(header, rows)
+		utils.PrintToTable(header, rows, nil)
 	},
-}
-
-func checkMesheryctlClientVersion(build string) {
-	utils.Log.Info("\nChecking for latest version of mesheryctl...")
-
-	// Inform user of the latest release version
-	res, err := utils.GetLatestStableReleaseTag()
-	if err != nil {
-		utils.Log.Warn(fmt.Errorf("\n  Unable to check for latest version of mesheryctl. %s", err))
-		return
-	}
-	// If user is running an outdated release, let them know.
-	if res != build {
-		utils.Log.Info("\n  ", build, " is not the latest release. Update to ", res, ".")
-	} else { // If user is running the latest release, let them know.
-		utils.Log.Info("\n  ", res, " is the latest release.")
-	}
 }

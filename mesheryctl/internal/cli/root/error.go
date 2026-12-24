@@ -1,17 +1,33 @@
+// Copyright Meshery Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package root
 
-import "github.com/layer5io/meshkit/errors"
+import "github.com/meshery/meshkit/errors"
 
+// Please reference the following before contributing an error code:
+// https://docs.meshery.io/project/contributing/contributing-error
+// https://github.com/meshery/meshkit/blob/master/errors/errors.go
 const (
-	ErrProcessingConfigCode        = "1050"
-	ErrCreatingConfigFileCode      = "1051"
-	ErrAddingTokenToConfigCode     = "1052"
-	ErrAddingContextToConfigCode   = "1053"
-	ErrUnmarshallingConfigFileCode = "1054"
-	ErrGettingRequestContextCode   = "1055"
-	ErrInvalidAPIResponseCode      = "1056"
-	ErrUnmarshallingAPIDataCode    = "1057"
-	ErrConnectingToServerCode      = "1058"
+	ErrProcessingConfigCode        = "mesheryctl-1010"
+	ErrCreatingConfigFileCode      = "mesheryctl-1011"
+	ErrAddingTokenToConfigCode     = "mesheryctl-1012"
+	ErrAddingContextToConfigCode   = "mesheryctl-1013"
+	ErrUnmarshallingConfigFileCode = "mesheryctl-1014"
+	ErrGettingRequestContextCode   = "mesheryctl-1015"
+	ErrUnmarshallingAPIDataCode    = "mesheryctl-1016"
+	ErrConnectingToServerCode      = "mesheryctl-1017"
 )
 
 var (
@@ -33,11 +49,7 @@ func ErrConnectingToServer(err error) error {
 }
 
 func ErrGettingRequestContext(err error) error {
-	return errors.New(ErrGettingRequestContextCode, errors.Fatal, []string{"Unable to add token to config"}, []string{"Unable to add token to config", err.Error()}, []string{}, []string{})
-}
-
-func ErrInvalidAPIResponse(err error) error {
-	return errors.New(ErrInvalidAPIResponseCode, errors.Fatal, []string{"Invalid API response encountered"}, []string{"Invalid API response encountered", err.Error()}, []string{}, []string{})
+	return errors.New(ErrGettingRequestContextCode, errors.Fatal, []string{"Unable to get request context"}, []string{"Unable to get request context", err.Error()}, []string{}, []string{})
 }
 
 func ErrUnmarshallingAPIData(err error) error {

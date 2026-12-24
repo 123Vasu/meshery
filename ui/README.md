@@ -1,38 +1,76 @@
-# Contributor Guide for UI component
+# <a name="contributing">Contributing Overview</a>
 
-This guide is specific to the Meshery UI component and involves steps/methods one need to follow while working on issues related to Meshery UI.
+Please do! Thank you for your help in improving Meshery! :balloon:
 
-## How to run Meshery UI?
-Meshery UI can be built and run in different ways. You will choose one of the two ways to build and run Meshery UI depending upon whether you are actively developing it (whether you are creating a new feature or fixing a bug in Meshery UI) or whether you simply need to use it as a user. Let's refer to these two methods as a _Development Build_ and _User Build._
+Find the complete set of contributor guides at https://docs.meshery.io/project/contributing
 
-#### 1. User Build:
-For general usage, one can run Meshery UI using Meshery's command client `mesheryctl`, by simply running the `mesheryctl system start` command.
-If you don't have the `mesheryctl` tool installed already, you can follow the [mesheryctl installation docs](https://docs.meshery.io/installation/mesheryctl) to install `mesheryctl` using various `package management` tools supported.
+---
 
-#### 2. Development Build:
-For purposes of actively developing Meshery UI, you first need to ensure you have npm v7 installed (`npm -v`) and if not install it (`npm -g i npm@7`), then install the dependencies using `make ui-setup` and then you can use either of the following approaches to build Meshery UI:
-1. Follow the procedure mentioned in Step 1 (User build) above, and start Meshery UI sever on the 9081 port, and login to Meshery UI using either of the providers mentioned on the login page. Then, to run a development server of Meshery UI, install the dependencies using the command mentioned above, then execute `make ui` to run the livereload-nodemon server on port 3000.
-    > **NOTE:** Please run the steps in order to avoid issues, as Meshery server should be running and logged-in before accessing the development server
-    > on 3000 port.
+## UI Development Patterns
 
-    > **NOTE:** Its strongly recommended to use  either [Node Version Manager](https://github.com/nvm-sh/nvm#node-version-manager---)) in linux/mac os systems or [NVM for Windows](https://github.com/coreybutler/nvm-windows#nvm-for-windows) on Windows systems so single `nvm use` / `nvm install` simplifies installing and using correct node version locallly **(v14.8.0)**, see [NVM Intro](https://github.com/nvm-sh/nvm#intro) for details. Otherwise, you might experience issues during local `npm i` similar to [4674](https://github.com/meshery/meshery/issues/4674) due to how optional dependencies are resolved in npm v6.
-    
-1. **`make server`** - Alternatively, build all of Meshery UI's components upfront before serving the UI. Do this in two steps:
- - Execute `make ui-setup` to iniatilize your environment and then `make ui-build` to build and export all Meshery UI components.
- - Execute `make server` to serve the prebuilt components. 
-This method doesn't provide a live reload server. You will have to build Meshery UI after making changes to the code and rerun these steps again in order to see those subsequent code changes reflected in the UI.
-    > **NOTE:** If you are using this method, make sure you don't have Meshery already running on 9081 port, using `mesheryctl`.
+### Table State Management
 
-## Tech stack used in Meshery-UI
-- Meshery UI uses NextJs to do server side rendering of ReactJS components. The folder `ui/components` contains all the ReactJS components involved in
-  building Meshery UI.
-- MaterialUI is being used extensively for the visual components of Meshery UI.
-- Billboard.js library is being used to display various charts, and comparison graphs in Meshery UI.
+All data tables in Meshery UI persist their navigation state (page, page size, sort order, search, and custom filters) in the URL so that links are shareable and state survives navigation. Two hooks handle this:
 
+#### `useTableUrlState` — URL-backed table state
 
-## Component naming convention
-For reference and easy code search, the components are named accordingly following the rule 'Meshery<Part of UI it involves>', for example: components
-involved in rendering the Results page of Meshery UI are named as 'MesheryResults.js', 'MesheryResultDialog.js', 'MesherySMIResults.js'. Please follow this convention if you are creating a new component.
+Located at `utils/hooks/useTableUrlState.ts`. Each table gets a short, stable key (e.g. `"con"` for Connections, `"des"` for Designs, `"fil"` for Filters). State is serialised as prefixed query parameters:
 
+| Param           | Description                                         |
+| --------------- | --------------------------------------------------- |
+| `<key>_page`    | Current page (omitted when 0)                       |
+| `<key>_ps`      | Page size (omitted when equal to the default)       |
+| `<key>_sort`    | Sort string, e.g. `"name asc"`                      |
+| `<key>_q`       | Search query                                        |
+| `<key>_<field>` | Custom filter fields declared in `defaults.filters` |
 
-<p style="text-align: center"><em>If you'll like to go to the main Meshery Contributor guide <a href="../CONTRIBUTING.md">click here</a></em></p>
+```tsx
+const { tableState, updateTableState, copyRowDeepLink } = useTableUrlState({
+  tableKey: 'con', // short stable prefix — never change once deployed
+  rowParam: 'connectionId', // URL param for row deep-links (default: <key>_row)
+  defaults: {
+    page: 0,
+    pageSize: 10,
+    sortOrder: 'created_at desc',
+    filters: { status: '', kind: '' },
+  },
+});
+
+// tableState.page / .pageSize / .sortOrder / .search / .filters are read-only
+// updateTableState({ page: 2 }) writes only the changed fields to the URL
+// copyRowDeepLink(id) builds a URL pointing at that row and copies it to the clipboard
+```
+
+`updateTableState` is referentially stable across renders (uses internal refs for router and defaults), so it is safe to include in child `useCallback` dependency arrays without causing cascade re-renders.
+
+#### `useColumnVisibilityPreference` — localStorage-backed column visibility
+
+Located at `utils/hooks/useColumnVisibilityPreference.ts`. User-initiated column toggles are persisted to `localStorage` under a `meshery_cols_<tableKey>` key. Responsive-layout updates (e.g. hiding columns at narrow widths) are applied on top without overwriting saved preferences.
+
+```tsx
+const { columnVisibility, setColumnVisibilityByUser, setColumnVisibilityByResponsive } =
+  useColumnVisibilityPreference('connections', responsiveColDefaults);
+
+// In a width-change effect:
+useEffect(() => {
+  setColumnVisibilityByResponsive(responsiveColDefaults);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [width, setColumnVisibilityByResponsive]);
+```
+
+Pass `setColumnVisibilityByUser` to the table's column-visibility toolbar so toggling a column is saved. Never call `setColumnVisibilityByResponsive` from user interaction — it does not save.
+
+#### Row Deep-Links in `ResponsiveDataTable`
+
+Use `getCopyDeepLinkAction` from `@sistent/sistent` to add a copy-link action to the row action menu:
+
+```tsx
+import { getCopyDeepLinkAction } from '@sistent/sistent';
+
+const actions: TableAction[] = [
+  getCopyDeepLinkAction(() => copyRowDeepLink(row.id)),
+  // ... other actions
+];
+```
+
+The helper accepts an optional `title` argument (default: `'Copy link'`) for i18n.

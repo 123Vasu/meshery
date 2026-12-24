@@ -1,14 +1,14 @@
 import React, { useReducer } from "react";
-import JoyRide, { ACTIONS, EVENTS, STATUS } from "react-joyride";
+import { Joyride as JoyRide, ACTIONS, EVENTS, STATUS } from "react-joyride";
 import { IconDiv } from "./tourStyledComponents";
 import { IconButton, Tooltip } from '@mui/material';
 import HelpIcon from '@mui/icons-material/Help';
 const TOUR_STEPS = [
   {
     target: ".first-step",
-    title: "Choose the Service Mesh that you would like to deploy",
+    title: "View Catalog items or publish your own design",
     placement: "right-start",
-    content: <i>Deploy any service mesh with a single click.</i>, 
+    content: <i>A Catalog is a web-based, public catalog to facilitate easy sharing and discovery of common cloud native architectures and design patterns.</i>, 
     disableBeacon: true,
   },
   {

@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,23 +18,22 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
+	"os/signal"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 	"github.com/pkg/errors"
 	apiextension "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes"
 
-	meshkitkube "github.com/layer5io/meshkit/utils/kubernetes"
-	log "github.com/sirupsen/logrus"
+	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	controllerConfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 
-	"github.com/layer5io/meshery-operator/api/v1alpha1"
+	"github.com/meshery/meshery-operator/api/v1alpha1"
 )
 
 var (
@@ -42,11 +41,14 @@ var (
 	forceDelete bool
 )
 
+var stopUsageMsg = "Usage: mesheryctl system stop [flags]\nRun 'mesheryctl system stop --help' to see detailed help message."
+
 // stopCmd represents the stop command
 var stopCmd = &cobra.Command{
 	Use:   "stop",
 	Short: "Stop Meshery",
-	Long:  `Stop all Meshery containers / remove all Meshery resources.`,
+	Long: `Stop all Meshery containers / remove all Meshery resources.
+	Find more information at: https://docs.meshery.io/reference/mesheryctl/system/stop`,
 	Example: `
 // Stop Meshery
 mesheryctl system stop
@@ -54,10 +56,22 @@ mesheryctl system stop
 // Reset Meshery's configuration file to default settings.
 mesheryctl system stop --reset
 
+// (optional) keep the Meshery namespace during uninstallation
+mesheryctl system stop --keep-namespace
+
 // Stop Meshery forcefully (use it when system stop doesn't work)
 mesheryctl system stop --force
 	`,
+	Args: func(_ *cobra.Command, args []string) error {
+		if len(args) != 0 {
+			return utils.ErrInvalidArgument(fmt.Errorf("too many arguments specified\n\n%s", stopUsageMsg))
+		}
+		return nil
+	},
 	PreRunE: func(cmd *cobra.Command, args []string) error {
+		if ctx := cmd.Context(); ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		//Check prerequisite
 		hcOptions := &HealthCheckOptions{
 			IsPreRunE:  true,
@@ -71,17 +85,42 @@ mesheryctl system stop --force
 		return hc.RunPreflightHealthChecks()
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(args) != 0 {
-			return errors.New(utils.SystemLifeCycleError(fmt.Sprintf("this command takes no arguments. See '%s --help' for more information.\n", cmd.CommandPath()), "stop"))
-		}
-		if err := stop(); err != nil {
+		if err := stopContext(cmd.Context()); err != nil {
 			return errors.Wrap(err, utils.SystemError("failed to stop Meshery"))
 		}
 		return nil
 	},
 }
 
+var userResponse bool
+
+// stop stops Meshery without a caller-supplied context.
 func stop() error {
+	return stopContext(context.Background())
+}
+
+// interruptibleContext returns a context that is canceled when ctx is done or
+// on the first interrupt. Once canceled, default interrupt handling is
+// restored so a further interrupt still terminates the process while a step
+// that does not observe the context is running.
+func interruptibleContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
+	context.AfterFunc(ctx, cancel)
+	return ctx, cancel
+}
+
+// stopContext stops Meshery with the caller's context.
+func stopContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Get viper instance used for context
 	mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 	if err != nil {
@@ -103,14 +142,19 @@ func stop() error {
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// if --force passed possibly no deployments running but other stale resource present
 	if !ok && !forceDelete {
-		log.Info("Meshery resources are not running. Nothing to stop.")
-		return nil
+		utils.Log.Info("Meshery resources are not running. Nothing to stop.")
+		// --reset only rewrites the meshconfig, so it applies even when
+		// nothing is running.
+		return resetMeshconfigIfRequested()
 	}
 
 	switch currCtx.GetPlatform() {
-	case "docker":
+	case platformDocker:
 		// if the platform is docker, then stop all the running containers
 		if _, err := os.Stat(utils.MesheryFolder); os.IsNotExist(err) {
 			if err := os.Mkdir(utils.MesheryFolder, 0777); err != nil {
@@ -118,49 +162,68 @@ func stop() error {
 			}
 		}
 
-		log.Info("Stopping Meshery resources...")
+		utils.Log.Info("Stopping Meshery resources...")
+
+		ctx, cancel := interruptibleContext(ctx)
+		defer cancel()
+
+		// Use compose library instead of exec.Command
+		composeClient, err := utils.NewComposeClient()
+		if err != nil {
+			return utils.ErrDockerComposeClient(err)
+		}
 
 		// Stop all Docker containers
-		stop := exec.Command("docker-compose", "-f", utils.DockerComposeFile, "stop")
-		stop.Stdout = os.Stdout
-		stop.Stderr = os.Stderr
-
-		if err := stop.Run(); err != nil {
-			return errors.Wrap(err, utils.SystemError("failed to stop meshery - could not stop some containers."))
+		if err := composeClient.Stop(ctx, utils.DockerComposeFile); err != nil {
+			return utils.ErrDockerComposeStop(err)
 		}
 
 		// Remove all Docker containers
-		stop = exec.Command("docker-compose", "-f", utils.DockerComposeFile, "rm", "-f")
-		stop.Stderr = os.Stderr
-
-		if err := stop.Run(); err != nil {
+		if err := composeClient.Remove(ctx, utils.DockerComposeFile); err != nil {
 			return ErrStopMeshery(err)
 		}
-		log.Info("Meshery resources is stopped.")
-	case "kubernetes":
+		utils.Log.Info("Meshery resources is stopped.")
+	case platformKubernetes:
 		client, err := meshkitkube.New([]byte(""))
 		if err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// if the platform is kubernetes, stop the deployment by uninstalling the helm charts
-		userResponse := false
+		userResponse = false
 		if utils.SilentFlag {
 			userResponse = true
 		} else {
 			// ask user for confirmation
-			userResponse = utils.AskForConfirmation("Meshery deployments will be deleted from your cluster. Are you sure you want to continue")
+			userResponse, err = utils.AskForConfirmationContext(ctx, "Meshery deployments will be deleted from your cluster. Are you sure you want to continue")
+			if err != nil {
+				return err
+			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !userResponse {
-			log.Info("Stop aborted.")
+			utils.Log.Info("Stop aborted.")
 			return nil
 		}
 
-		log.Info("Stopping Meshery resources...")
+		utils.Log.Info("Stopping Meshery resources...")
 
 		// Delete the CR instances for brokers and meshsyncs
 		// this needs to be executed before deleting the helm release, or the CR instances cannot be found for some reason
-		if err = invokeDeleteCRs(client); err != nil {
+		crCtx, stopCRInterrupts := interruptibleContext(ctx)
+		err = invokeDeleteCRs(crCtx, client)
+		stopCRInterrupts()
+		if err != nil {
+			return err
+		}
+
+		// Keep default interrupt handling during Helm uninstall and force cleanup.
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -186,46 +249,56 @@ func stop() error {
 			// }
 
 			// Dry run passed; now delete meshery components with the helm pkg
-			err := applyHelmCharts(client, currCtx, currCtx.GetVersion(), false, meshkitkube.UNINSTALL)
+			err := applyHelmCharts(client, currCtx, currCtx.GetVersion(), false, meshkitkube.UNINSTALL, "", "")
 			if err != nil {
 				return errors.Wrap(err, "cannot stop Meshery")
 			}
 		}
 
 		// Delete the CRDs for brokers and meshsyncs
-		if err = invokeDeleteCRDs(); err != nil {
+		deleteCtx, stopDeleteInterrupts := interruptibleContext(ctx)
+		defer stopDeleteInterrupts()
+		if err = invokeDeleteCRDs(deleteCtx); err != nil {
 			return err
 		}
 
 		if !utils.KeepNamespace {
-			log.Info("Deleting Meshery Namespace...")
-			if err = deleteNs(utils.MesheryNamespace, client.KubeClient); err != nil {
+			utils.Log.Info("Deleting Meshery Namespace...")
+			if err = deleteNs(deleteCtx, utils.MesheryNamespace, client.KubeClient); err != nil {
 				return err
 			}
+			// The namespace wait does not observe ctx; restore default
+			// interrupt handling for it.
+			stopDeleteInterrupts()
 			// Wait for the namespace to be deleted
 			deleted, err := utils.CheckMesheryNsDelete()
 			if err != nil || !deleted {
-				log.Info("Meshery is taking too long to stop.\nPlease check the status of the pods by executing “mesheryctl system status”.")
+				utils.Log.Info("Meshery is taking too long to stop.\nPlease check the status of the pods by executing “mesheryctl system status”.")
 			} else {
-				log.Info("Meshery resources are stopped.")
+				utils.Log.Info("Meshery resources are stopped.")
 			}
 		} else {
-			log.Info("Meshery resources are stopped.")
+			utils.Log.Info("Meshery resources are stopped.")
 		}
 	}
 
-	// Reset Meshery config file to default settings
-	if utils.ResetFlag {
-		err := resetMesheryConfig()
-		if err != nil {
-			return ErrResetMeshconfig(err)
-		}
+	return resetMeshconfigIfRequested()
+}
+
+// resetMeshconfigIfRequested resets the meshconfig to default settings when
+// --reset is set.
+func resetMeshconfigIfRequested() error {
+	if !utils.ResetFlag {
+		return nil
+	}
+	if err := resetMesheryConfig(); err != nil {
+		return ErrResetMeshconfig(err)
 	}
 	return nil
 }
 
 // invokeDeleteCRs is a wrapper of deleteCR to delete CR instances (brokers and meshsyncs)
-func invokeDeleteCRs(client *meshkitkube.Client) error {
+func invokeDeleteCRs(ctx context.Context, client *meshkitkube.Client) error {
 	const (
 		brokerResourceName   = "brokers"
 		brokerInstanceName   = "meshery-broker"
@@ -233,41 +306,45 @@ func invokeDeleteCRs(client *meshkitkube.Client) error {
 		meshsyncInstanceName = "meshery-meshsync"
 	)
 
-	if err := deleteCR(brokerResourceName, brokerInstanceName, client); err != nil {
+	if err := deleteCR(ctx, brokerResourceName, brokerInstanceName, client); err != nil {
 		err = ErrStopMeshery(errors.Wrap(err, "cannot delete CR "+brokerInstanceName))
 		if !forceDelete {
 			return err
 		}
 
-		log.Debug(err)
+		utils.Log.Debug(err)
 	}
 
-	if err := deleteCR(meshsyncResourceName, meshsyncInstanceName, client); err != nil {
+	if err := deleteCR(ctx, meshsyncResourceName, meshsyncInstanceName, client); err != nil {
 		err = ErrStopMeshery(errors.Wrap(err, "cannot delete CR "+meshsyncInstanceName))
 		if !forceDelete {
 			return err
 		}
 
-		log.Debug(err)
+		utils.Log.Debug(err)
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 // deleteCRs delete the specified CR instance in the clusters
-func deleteCR(resourceName, instanceName string, client *meshkitkube.Client) error {
+func deleteCR(ctx context.Context, resourceName, instanceName string, client *meshkitkube.Client) error {
 	return client.DynamicKubeClient.Resource(schema.GroupVersionResource{
 		Group:    v1alpha1.GroupVersion.Group,
 		Version:  v1alpha1.GroupVersion.Version,
 		Resource: resourceName,
-	}).Namespace(utils.MesheryNamespace).Delete(context.TODO(), instanceName, metav1.DeleteOptions{})
+	}).Namespace(utils.MesheryNamespace).Delete(ctx, instanceName, metav1.DeleteOptions{})
 }
 
 // invokeDeleteCRs is a wrapper of deleteCRD to delete CRDs (brokers and meshsyncs)
-func invokeDeleteCRDs() error {
+func invokeDeleteCRDs(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	const (
-		brokerCRDName   = "brokers.meshery.layer5.io"
-		meshsyncCRDName = "meshsyncs.meshery.layer5.io"
+		brokerCRDName   = "brokers.meshery.io"
+		meshsyncCRDName = "meshsyncs.meshery.io"
 	)
 
 	cfg := controllerConfig.GetConfigOrDie()
@@ -278,37 +355,37 @@ func invokeDeleteCRDs() error {
 			return err
 		}
 
-		log.Debug(err)
+		utils.Log.Debug(err)
 	}
 
-	if err = deleteCRD(brokerCRDName, client); err != nil {
+	if err = deleteCRD(ctx, brokerCRDName, client); err != nil {
 		err = ErrStopMeshery(errors.Wrap(err, "cannot delete CRD "+brokerCRDName))
 		if !forceDelete {
 			return err
 		}
 
-		log.Debug(err)
+		utils.Log.Debug(err)
 	}
 
-	if err = deleteCRD(meshsyncCRDName, client); err != nil {
+	if err = deleteCRD(ctx, meshsyncCRDName, client); err != nil {
 		err = ErrStopMeshery(errors.Wrap(err, "cannot delete CRD "+meshsyncCRDName))
 		if !forceDelete {
 			return err
 		}
 
-		log.Debug(err)
+		utils.Log.Debug(err)
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 // deleteCRs delete the specified CRD in the clusters
-func deleteCRD(name string, client *apiextension.Clientset) error {
-	return client.ApiextensionsV1().CustomResourceDefinitions().Delete(context.TODO(), name, metav1.DeleteOptions{})
+func deleteCRD(ctx context.Context, name string, client *apiextension.Clientset) error {
+	return client.ApiextensionsV1().CustomResourceDefinitions().Delete(ctx, name, metav1.DeleteOptions{})
 }
 
-func deleteNs(ns string, client *kubernetes.Clientset) error {
-	return client.CoreV1().Namespaces().Delete(context.TODO(), ns, metav1.DeleteOptions{})
+func deleteNs(ctx context.Context, ns string, client *kubernetes.Clientset) error {
+	return client.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{})
 }
 
 func init() {

@@ -1,50 +1,38 @@
 package filter
 
 import (
+	"fmt"
+	"net/url"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
-	"github.com/jarcoal/httpmock"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	"github.com/gofrs/uuid"
+	mkerrors "github.com/meshery/meshkit/errors"
+
+	"github.com/meshery/meshery/server/models"
+
+	mesheryctlflags "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/flags"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 )
 
-func TestPatternView(t *testing.T) {
-	// setup current context
-	utils.SetupContextEnv(t)
+func TestViewCmd(t *testing.T) {
+	mesheryctlflags.InitValidators(FilterCmd)
 
-	// initialize mock server for handling requests
-	utils.StartMockery(t)
-
-	// create a test helper
-	testContext := utils.NewTestHelper(t)
-
-	// get current directory
 	_, filename, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("Not able to get current working directory")
 	}
 	currDir := filepath.Dir(filename)
-	fixturesDir := filepath.Join(currDir, "fixtures")
 
-	// test scenrios for fetching data
-	tests := []struct {
-		Name             string
-		Args             []string
-		URL              string
-		Fixture          string
-		Token            string
-		ExpectedResponse string
-		ExpectError      bool
-	}{
-
+	ListTests := []utils.MesheryListCommandTest{
 		{
 			Name:             "Fetch Filter View",
 			Args:             []string{"view", "KumaTest"},
 			ExpectedResponse: "view.filter.output.golden",
 			Fixture:          "view.filter.api.response.golden",
-			URL:              testContext.BaseURL + "/api/filter",
-			Token:            filepath.Join(fixturesDir, "token.golden"),
+			URL:              "/api/filter",
 			ExpectError:      false,
 		},
 		{
@@ -52,72 +40,168 @@ func TestPatternView(t *testing.T) {
 			Args:             []string{"view", "957fbc9b-a655-4892-823d-375102a9587c"},
 			ExpectedResponse: "view.id.filter.output.golden",
 			Fixture:          "view.id.filter.api.response.golden",
-			URL:              testContext.BaseURL + "/api/filter/957fbc9b-a655-4892-823d-375102a9587c",
-			Token:            filepath.Join(fixturesDir, "token.golden"),
-			ExpectError:      false,
-		},
-		{
-			Name:             "Fetch Filter View for non existing filter",
-			Args:             []string{"view", "xyz"},
-			ExpectedResponse: "view.nonexisting.filter.output.golden",
-			Fixture:          "view.nonexisting.filter.api.response.golden",
-			URL:              testContext.BaseURL + "/api/filter",
-			Token:            filepath.Join(fixturesDir, "token.golden"),
+			URL:              "/api/filter/957fbc9b-a655-4892-823d-375102a9587c",
 			ExpectError:      false,
 		},
 	}
 
-	// Run tests
+	utils.InvokeMesheryctlTestListCommand(t, update, FilterCmd, ListTests, currDir, "filter")
+}
+
+func TestFilterViewSaveCreatesFileWithExtension(t *testing.T) {
+	mesheryctlflags.InitValidators(FilterCmd)
+
+	const filterID = "957fbc9b-a655-4892-823d-375102a9587c"
+
+	mesheryDir := utils.IsolateMesheryHome(t)
+
+	run := utils.MesheryCommandRun{
+		Cmd:        FilterCmd,
+		Args:       []string{"view", filterID, "--output-format", "json", "--save"},
+		CommandDir: utils.CallerDir(t),
+		Mocks: []utils.MockURL{
+			{
+				URL:      "/api/filter",
+				Response: "view.filter.api.response.golden",
+			},
+			{
+				URL:      "/api/filter/" + filterID,
+				Response: "view.id.filter.api.response.golden",
+			},
+		},
+	}
+	if _, err := utils.RunMesheryctlCommand(t, run); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	utils.AssertFileExists(t, filepath.Join(mesheryDir, "filter_KumaTest_957fbc9b.json"))
+}
+
+func TestSelectFilterByName(t *testing.T) {
+	original := runFilterSelectPrompt
+	t.Cleanup(func() { runFilterSelectPrompt = original })
+	first := &models.MesheryFilter{Name: "auth"}
+	second := &models.MesheryFilter{Name: "auth"}
+	upper := &models.MesheryFilter{Name: "AUTH"}
+	partial := &models.MesheryFilter{Name: "oauth2-proxy"}
+	tests := []struct {
+		name      string
+		filters   []*models.MesheryFilter
+		query     string
+		want      *models.MesheryFilter
+		wantError bool
+		prompt    bool
+	}{
+		{"exact before substring", []*models.MesheryFilter{partial, first}, "auth", first, false, false},
+		{"exact before case-insensitive", []*models.MesheryFilter{upper, first}, "auth", first, false, false},
+		{"case-insensitive", []*models.MesheryFilter{upper}, "auth", upper, false, false},
+		{"substring rejected", []*models.MesheryFilter{partial}, "auth", nil, true, false},
+		{"duplicate exact prompts", []*models.MesheryFilter{first, second}, "auth", second, false, true},
+	}
 	for _, tt := range tests {
-		t.Run(tt.Name, func(t *testing.T) {
-			// View api response from golden files
-			apiResponse := utils.NewGoldenFile(t, tt.Fixture, fixturesDir).Load()
-
-			// set token
-			utils.TokenFlag = tt.Token
-
-			// mock response
-			httpmock.RegisterResponder("GET", tt.URL,
-				httpmock.NewStringResponder(200, apiResponse))
-
-			// Expected response
-			testdataDir := filepath.Join(currDir, "testdata")
-			golden := utils.NewGoldenFile(t, tt.ExpectedResponse, testdataDir)
-
-			b := utils.SetupMeshkitLoggerTesting(t, false)
-			FilterCmd.SetOutput(b)
-
-			FilterCmd.SetArgs(tt.Args)
-			err := FilterCmd.Execute()
-			if err != nil {
-				// if we're supposed to get an error
-				if tt.ExpectError {
-					// write it in file
-					if *update {
-						golden.Write(err.Error())
-					}
-					expectedResponse := golden.Load()
-
-					utils.Equals(t, expectedResponse, err.Error())
-					return
-				}
-				t.Fatal(err)
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			runFilterSelectPrompt = func(_ string, _ []string) (int, error) { called = true; return 1, nil }
+			got, err := selectFilterByName(tt.filters, tt.query)
+			if (err != nil) != tt.wantError || got != tt.want || called != tt.prompt {
+				t.Fatalf("got %v, err %v, prompted %v", got, err, called)
 			}
-
-			// response being printed in console
-			output := b.String()
-			actualResponse := output
-
-			// write it in file
-			if *update {
-				golden.Write(actualResponse)
-			}
-			expectedResponse := golden.Load()
-
-			utils.Equals(t, expectedResponse, actualResponse)
 		})
 	}
+}
 
-	// stop mock server
-	utils.StopMockery(t)
+func TestFetchFilterSearchPages(t *testing.T) {
+	calls := 0
+	got, err := fetchFilterSearch("auth & token", func(raw string) (*models.MesheryFilterPage, error) {
+		u, parseErr := url.Parse(raw)
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		if u.Query().Get("search") != "auth & token" || u.Query().Get("page") != fmt.Sprint(calls) {
+			t.Fatalf("unexpected query %s", raw)
+		}
+		calls++
+		if calls == 1 {
+			return &models.MesheryFilterPage{PageSize: 1, TotalCount: 2, Filters: []*models.MesheryFilter{{Name: "partial"}}}, nil
+		}
+		return &models.MesheryFilterPage{PageSize: 1, TotalCount: 2, Filters: []*models.MesheryFilter{{Name: "auth & token"}}}, nil
+	})
+	if err != nil || calls != 2 || len(got.Filters) != 2 || got.Filters[1].Name != "auth & token" {
+		t.Fatalf("pages=%d result=%v error=%v", calls, got, err)
+	}
+}
+
+func TestFilterViewNotFoundReturnsTypedError(t *testing.T) {
+	mesheryctlflags.InitValidators(FilterCmd)
+	run := utils.MesheryCommandRun{Cmd: FilterCmd, Args: []string{"view", "xyz"}, CommandDir: utils.CallerDir(t), Mocks: []utils.MockURL{{URL: "/api/filter", Response: "view.nonexisting.filter.api.response.golden"}}}
+	_, err := utils.RunMesheryctlCommand(t, run)
+	if err == nil || mkerrors.GetCode(err) != ErrFilterNotFoundCode {
+		t.Fatalf("got %v, want %s", err, ErrFilterNotFoundCode)
+	}
+}
+
+func TestFetchFilterSearchDeduplicatesAndGuardsProgress(t *testing.T) {
+	id1 := uuid.Must(uuid.NewV4())
+	id2 := uuid.Must(uuid.NewV4())
+	id3 := uuid.Must(uuid.NewV4())
+
+	t.Run("rejects overlapping page that adds no new filter IDs", func(t *testing.T) {
+		calls := 0
+		_, err := fetchFilterSearch("dup", func(string) (*models.MesheryFilterPage, error) {
+			calls++
+			if calls == 1 {
+				return &models.MesheryFilterPage{
+					PageSize:   2,
+					TotalCount: 3,
+					Filters: []*models.MesheryFilter{
+						{ID: &id1, Name: "dup"},
+						{ID: &id2, Name: "dup-other"},
+					},
+				}, nil
+			}
+			// Page 1 repeats an already-seen filter due to concurrent update shift.
+			return &models.MesheryFilterPage{
+				PageSize:   2,
+				TotalCount: 3,
+				Filters:    []*models.MesheryFilter{{ID: &id1, Name: "dup"}},
+			}, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "incomplete filter search results") {
+			t.Fatalf("expected incomplete filter search results error, got %v", err)
+		}
+	})
+
+	t.Run("deduplicates repeated IDs while preserving distinct same-name filters", func(t *testing.T) {
+		calls := 0
+		got, err := fetchFilterSearch("dup", func(string) (*models.MesheryFilterPage, error) {
+			calls++
+			if calls == 1 {
+				return &models.MesheryFilterPage{
+					PageSize:   2,
+					TotalCount: 3,
+					Filters: []*models.MesheryFilter{
+						{ID: &id1, Name: "dup"},
+						{ID: &id2, Name: "dup"},
+					},
+				}, nil
+			}
+			return &models.MesheryFilterPage{
+				PageSize:   2,
+				TotalCount: 3,
+				Filters: []*models.MesheryFilter{
+					{ID: &id2, Name: "dup"},
+					{ID: &id3, Name: "dup"},
+				},
+			}, nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(got.Filters) != 3 {
+			t.Fatalf("got %d filters, want 3 unique filters", len(got.Filters))
+		}
+		if *got.Filters[0].ID != id1 || *got.Filters[1].ID != id2 || *got.Filters[2].ID != id3 {
+			t.Fatalf("unexpected filter IDs order/set: %v, %v, %v", *got.Filters[0].ID, *got.Filters[1].ID, *got.Filters[2].ID)
+		}
+	})
 }

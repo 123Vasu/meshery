@@ -10,7 +10,7 @@ type Environment struct {
 	NodeCount  int    `yaml:"node_count,omitempty"`
 }
 
-// MeshConfig - represents a service mesh config
+// MeshConfig - represents configuration
 type MeshConfig struct {
 	MeshPolicyEnabled    bool `yaml:"mesh_policy_enabled,omitempty"`
 	MeshTelemetryEnabled bool `yaml:"mesh_telemetry_enabled,omitempty"`
@@ -104,7 +104,7 @@ type Metrics struct {
 	IndividualWorkload *Workload         `yaml:"individual_workload_1,omitempty"`
 }
 
-// PerformanceSpec - represents SMP, see here https://github.com/layer5io/service-mesh-performance-specification
+// PerformanceSpec - represents SMP, see here https://github.com/service-mesh-performance-specification/service-mesh-performance-specification
 type PerformanceSpec struct {
 	SMPVersion   string            `yaml:"smp_version,omitempty"`
 	id           string            `yaml:"id,omitempty"`

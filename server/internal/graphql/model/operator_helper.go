@@ -3,48 +3,75 @@ package model
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	operatorv1alpha1 "github.com/layer5io/meshery-operator/api/v1alpha1"
-	operatorClient "github.com/layer5io/meshery-operator/pkg/client"
-	"github.com/layer5io/meshery/server/models"
-	brokerpkg "github.com/layer5io/meshkit/broker"
-	"github.com/layer5io/meshkit/broker/nats"
-	"github.com/layer5io/meshkit/utils"
-	mesherykube "github.com/layer5io/meshkit/utils/kubernetes"
-	"github.com/sirupsen/logrus"
-	v1 "k8s.io/api/core/v1"
+	operatorv1alpha1 "github.com/meshery/meshery-operator/api/v1alpha1"
+	operatorClient "github.com/meshery/meshery-operator/pkg/client"
+	"github.com/meshery/meshery/server/models"
+	brokerpkg "github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/broker/nats"
+	"github.com/meshery/meshkit/logger"
+
+	"github.com/meshery/meshkit/models/controllers"
+	"github.com/meshery/meshkit/utils"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	kubeerror "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"k8s.io/client-go/rest"
 )
 
 const (
-	Namespace       = "meshery"
-	RequestSubject  = "meshery.meshsync.request"
-	MeshsyncSubject = "meshery.meshsync.core"
-	BrokerQueue     = "meshery"
+	Namespace                = "meshery"
+	RequestSubject           = "meshery.meshsync.request"
+	MeshSyncBrokerConnection = "meshsync"
 )
 
-var (
-	meshsyncVersion string
-)
-
-func Initialize(client *mesherykube.Client, delete bool, adapterTracker models.AdaptersTrackerInterface) error {
-	// installOperator
-	err := installUsingHelm(client, delete, adapterTracker)
-	if err != nil {
-		return err
+var tcpCheck = func(hp *utils.HostPort, mock *utils.MockOptions) bool {
+	if mock != nil {
+		return utils.TcpCheck(hp, mock)
 	}
+	if hp == nil {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(hp.Address, strconv.Itoa(int(hp.Port))), 5*time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+var brokerPollInterval = 1 * time.Second
 
-	return nil
+func parseBrokerEndpoint(raw string) (string, int, bool) {
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || host == "" {
+		return "", 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return "", 0, false
+	}
+	return host, port, true
+}
+
+type Connections struct {
+	Connections []connection `json:"connections"`
+}
+
+type connection struct {
+	Name string `json:"name"`
 }
 
 func GetOperator(kubeclient *mesherykube.Client) (string, string, error) {
 	if kubeclient == nil || kubeclient.KubeClient == nil {
-		return "", "", ErrMesheryClient(nil)
+		return "", "", ErrMesheryClientNil
 	}
 
 	dep, err := kubeclient.KubeClient.AppsV1().Deployments("meshery").Get(context.TODO(), "meshery-operator", metav1.GetOptions{})
@@ -61,141 +88,193 @@ func GetOperator(kubeclient *mesherykube.Client) (string, string, error) {
 		}
 	}
 
-	return dep.ObjectMeta.Name, version, nil
+	return dep.Name, version, nil
 }
 
-func GetControllersInfo(mesheryKubeClient *mesherykube.Client, brokerConn brokerpkg.Handler) ([]*OperatorControllerStatus, error) {
-	controllers := make([]*OperatorControllerStatus, 0)
+func GetBrokerInfo(broker controllers.IMesheryController, log logger.Handler) OperatorControllerStatus {
+	brokerStatus := broker.GetStatus().String()
+	monitorEndpoint, err := broker.GetEndpointForPort("monitor")
+	log.Debug("broker monitor endpoint", monitorEndpoint, err)
 
-	mesheryclient, err := operatorClient.New(&mesheryKubeClient.RestConfig)
-	if err != nil {
-		if mesheryclient == nil {
-			return controllers, ErrMesheryClient(nil)
+	if brokerStatus == controllers.Connected.String() {
+		brokerEndpoint, _ := broker.GetPublicEndpoint()
+		brokerStatus = fmt.Sprintf("%s %s", brokerStatus, brokerEndpoint)
+	}
+	// change the type of IMesheryController GetName() to to models.MesheryController
+	// and use MesheryControllersStatusListItem instead of OperatorControllerStatus
+	brokerControllerStatus := OperatorControllerStatus{
+		Name:   broker.GetName(),
+		Status: Status(brokerStatus),
+	}
+
+	brokerControllerStatus.Version, _ = broker.GetVersion()
+
+	return brokerControllerStatus
+}
+
+func GetMeshSyncInfo(meshsync controllers.IMesheryController, broker controllers.IMesheryController, log logger.Handler) OperatorControllerStatus {
+	if meshsync == nil {
+		log.Warn(fmt.Errorf("operator_helper::GetMeshSyncInfo: meshsync controller is nil"))
+		return OperatorControllerStatus{
+			Status: StatusUnknown,
 		}
-		return controllers, ErrMesheryClient(err)
 	}
+	meshsyncStatus := meshsync.GetStatus().String()
 
-	broker, err := GetBrokerInfo(mesheryclient, mesheryKubeClient, brokerConn)
-	if err != nil {
-		return controllers, err
-	}
+	// change the type of IMesheryController GetName() to to models.MesheryController
+	// and use MesheryControllersStatusListItem instead of OperatorControllerStatus
+	if broker == nil {
+		meshsyncStatus = controllers.Unknown.String()
+	} else {
+		// Debug block
+		monitorEndpoint, err := broker.GetEndpointForPort("monitor")
+		log.Debug("broker monitor endpoint", monitorEndpoint, err)
 
-	controllers = append(controllers, &broker)
-
-	meshsync, err := GetMeshSyncInfo(mesheryclient, mesheryKubeClient)
-	if err != nil {
-		return controllers, err
-	}
-
-	controllers = append(controllers, &meshsync)
-
-	return controllers, nil
-}
-
-func GetBrokerInfo(mesheryclient operatorClient.Interface, mesheryKubeClient *mesherykube.Client, brokerConn brokerpkg.Handler) (OperatorControllerStatus, error) {
-	var brokerStatus OperatorControllerStatus
-
-	broker, err := mesheryclient.CoreV1Alpha1().Brokers(Namespace).Get(context.TODO(), "meshery-broker", metav1.GetOptions{})
-	if err != nil && !kubeerror.IsNotFound(err) {
-		return brokerStatus, ErrMesheryClient(err)
-	}
-	statefulSet, err := mesheryKubeClient.KubeClient.AppsV1().StatefulSets("meshery").Get(context.TODO(), "meshery-broker", metav1.GetOptions{})
-	brokerVersion := ""
-	if err == nil {
-		brokerVersion = imageVersionExtractUtil(statefulSet.Spec.Template, "nats")
-	}
-	if err == nil {
-		status := fmt.Sprintf("%s %s", StatusConnected, broker.Status.Endpoint.External)
-		if brokerConn.Info() != brokerpkg.NotConnected {
-			brokerStatus.Status = Status(status)
+		if meshsyncStatus == controllers.Connected.String() {
+			brokerEndpoint, err := broker.GetPublicEndpoint()
+			if err != nil {
+				log.Warn(err) // Log the original error
+			} else if brokerEndpoint == "" {
+				log.Warn(fmt.Errorf("broker public endpoint is empty")) // Log a new error
+			} else {
+				meshsyncStatus = fmt.Sprintf("%s %s", meshsyncStatus, brokerEndpoint)
+			}
 		}
-		brokerStatus.Name = "broker"
-		brokerStatus.Version = brokerVersion
+	}
+	version, _ := meshsync.GetVersion()
+	meshsyncControllerStatus := OperatorControllerStatus{
+		Name:    meshsync.GetName(),
+		Version: version,
+		Status:  Status(meshsyncStatus),
 	}
 
-	return brokerStatus, nil
+	return meshsyncControllerStatus
 }
 
-func GetMeshSyncInfo(mesheryclient operatorClient.Interface, mesheryKubeClient *mesherykube.Client) (OperatorControllerStatus, error) {
-	var meshsyncStatus OperatorControllerStatus
-	meshsync, err := mesheryclient.CoreV1Alpha1().MeshSyncs(Namespace).Get(context.TODO(), "meshery-meshsync", metav1.GetOptions{})
-	if err != nil && !kubeerror.IsNotFound(err) {
-		return meshsyncStatus, ErrMesheryClient(err)
-	}
+var (
+	// brokerParamCodec is initialized once from operatorClient.Scheme so
+	// concurrent SubscribeToBroker calls do not race on meshery-operator's
+	// package-global v1alpha1.ParameterCodec (which operatorClient.New
+	// overwrites unsynchronized on every invocation).
+	brokerParamCodec = runtime.NewParameterCodec(operatorClient.Scheme)
 
-	meshsyncDeployment, err := mesheryKubeClient.KubeClient.AppsV1().Deployments("meshery").Get(context.TODO(), "meshery-meshsync", metav1.GetOptions{})
-	meshsyncVersion := ""
-	var status string
-	if err == nil {
-		status = fmt.Sprintf("%s %s", StatusEnabled, meshsync.Status.PublishingTo)
-		meshsyncVersion = imageVersionExtractUtil(meshsyncDeployment.Spec.Template, "meshsync")
-	}
-	if err != nil && kubeerror.IsNotFound(err) {
-		status = StatusDisabled.String()
-	}
+	// brokerConnMu serializes broker endpoint snapshotting, NATS connection
+	// replacement (including closing the prior connection before DeepCopyInto),
+	// K8sConnectionTracker reconciliation, and resync publishing so concurrent
+	// operator activations cannot race on the shared brokerConn or evict each
+	// other's tracked endpoints.
+	brokerConnMu sync.Mutex
+)
 
-	meshsyncStatus.Status = Status(status)
-	meshsyncStatus.Name = "meshsync"
-	meshsyncStatus.Version = meshsyncVersion
-	return meshsyncStatus, nil
+func newBrokerRESTClient(cfg rest.Config) (rest.Interface, error) {
+	cfg.GroupVersion = &operatorClient.SchemeGroupVersion
+	cfg.APIPath = "/apis"
+	cfg.ContentType = runtime.ContentTypeJSON
+	cfg.NegotiatedSerializer = serializer.NewCodecFactory(operatorClient.Scheme).WithoutConversion()
+	return rest.RESTClientFor(&cfg)
 }
 
-func SubscribeToBroker(provider models.Provider, mesheryKubeClient *mesherykube.Client, datach chan *brokerpkg.Message, brokerConn brokerpkg.Handler, ct *K8sConnectionTracker) (string, error) {
+func pollBroker(brokerClient rest.Interface, attempts int, interval time.Duration) (*operatorv1alpha1.Broker, error) {
 	var broker *operatorv1alpha1.Broker
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		b := &operatorv1alpha1.Broker{}
+		err := brokerClient.Get().
+			Namespace(Namespace).
+			Resource("brokers").
+			Name("meshery-broker").
+			VersionedParams(&metav1.GetOptions{}, brokerParamCodec).
+			Do(context.Background()).
+			Into(b)
+		if err == nil {
+			broker = b
+			if broker.Status.Endpoint.External != "" {
+				return broker, nil
+			}
+		} else {
+			lastErr = err
+		}
+		if interval > 0 {
+			time.Sleep(interval)
+		}
+	}
+	if broker == nil {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("meshery-broker not found")
+		}
+		return nil, lastErr
+	}
+	return broker, nil
+}
+
+func SubscribeToBroker(p models.Provider, mesheryKubeClient *mesherykube.Client, brokerConn brokerpkg.Handler, ct *K8sConnectionTracker) (string, error) {
+	return SubscribeToBrokerForContext(p, mesheryKubeClient, brokerConn, ct, "")
+}
+
+func SubscribeToBrokerForContext(_ models.Provider, mesheryKubeClient *mesherykube.Client, brokerConn brokerpkg.Handler, ct *K8sConnectionTracker, ctxID string) (string, error) {
+	brokerClient, err := newBrokerRESTClient(mesheryKubeClient.RestConfig)
+	if err != nil {
+		return "", ErrMesheryClient(err)
+	}
+
+	broker, err := pollBroker(brokerClient, 60, brokerPollInterval)
+	if err != nil {
+		return "", ErrMesheryClient(fmt.Errorf("failed to get meshery-broker: %w", err))
+	}
+
+	endpoint := broker.Status.Endpoint.Internal
+	internalHost, internalPort, internalValid := parseBrokerEndpoint(broker.Status.Endpoint.Internal)
+	internalReachable := internalValid && tcpCheck(&utils.HostPort{
+		Address: internalHost,
+		Port:    int32(internalPort),
+	}, nil)
+	if !internalReachable {
+		port := internalPort
+		externalReachable := false
+		if externalHost, externalPort, externalValid := parseBrokerEndpoint(broker.Status.Endpoint.External); externalValid {
+			endpoint = broker.Status.Endpoint.External
+			port = externalPort
+			externalReachable = tcpCheck(&utils.HostPort{
+				Address: externalHost,
+				Port:    int32(port),
+			}, nil)
+		}
+		if !externalReachable && port > 0 {
+			if !tcpCheck(&utils.HostPort{
+				Address: "host.docker.internal",
+				Port:    int32(port),
+			}, nil) {
+				if u, parseErr := url.Parse(mesheryKubeClient.RestConfig.Host); parseErr == nil && u != nil && u.Hostname() != "" {
+					if tcpCheck(&utils.HostPort{
+						Address: u.Hostname(),
+						Port:    int32(port),
+					}, nil) {
+						endpoint = net.JoinHostPort(u.Hostname(), strconv.Itoa(port))
+					}
+				}
+			} else {
+				endpoint = fmt.Sprintf("host.docker.internal:%d", port)
+			}
+		}
+	}
+	brokerConnMu.Lock()
+	defer brokerConnMu.Unlock()
+
 	var endpoints []string
 	if ct != nil {
 		endpoints = ct.ListBrokerEndpoints()
 	}
-	mesheryclient, err := operatorClient.New(&mesheryKubeClient.RestConfig)
-	if err != nil {
-		if mesheryclient == nil {
-			return "", ErrMesheryClient(nil)
-		}
-		return "", ErrMesheryClient(err)
-	}
-
-	timeout := 60
-	for timeout > 0 {
-		broker, err = mesheryclient.CoreV1Alpha1().Brokers(Namespace).Get(context.Background(), "meshery-broker", metav1.GetOptions{})
-		if err == nil && broker.Status.Endpoint.External != "" {
+	alreadyTracked := false
+	for _, ep := range endpoints {
+		if ep == endpoint {
+			alreadyTracked = true
 			break
 		}
-
-		timeout--
-		time.Sleep(1 * time.Second)
+	}
+	if !alreadyTracked {
+		endpoints = append(endpoints, endpoint)
 	}
 
-	endpoint := broker.Status.Endpoint.Internal
-	if len(strings.Split(broker.Status.Endpoint.Internal, ":")) > 1 {
-		port, _ := strconv.Atoi(strings.Split(broker.Status.Endpoint.Internal, ":")[1])
-		if !utils.TcpCheck(&utils.HostPort{
-			Address: strings.Split(broker.Status.Endpoint.Internal, ":")[0],
-			Port:    int32(port),
-		}, nil) {
-			endpoint = broker.Status.Endpoint.External
-			port, _ = strconv.Atoi(strings.Split(broker.Status.Endpoint.External, ":")[1])
-			if !utils.TcpCheck(&utils.HostPort{
-				Address: strings.Split(broker.Status.Endpoint.External, ":")[0],
-				Port:    int32(port),
-			}, nil) {
-				if !utils.TcpCheck(&utils.HostPort{
-					Address: "host.docker.internal",
-					Port:    int32(port),
-				}, nil) {
-					u, _ := url.Parse(mesheryKubeClient.RestConfig.Host)
-					if utils.TcpCheck(&utils.HostPort{
-						Address: u.Hostname(),
-						Port:    int32(port),
-					}, nil) {
-						endpoint = fmt.Sprintf("%s:%d", u.Hostname(), int32(port))
-					}
-				} else {
-					endpoint = fmt.Sprintf("host.docker.internal:%d", int32(port))
-				}
-			}
-		}
-	}
-	endpoints = append(endpoints, endpoint)
 	// subscribing to nats
 	conn, err := nats.New(nats.Options{
 		URLS:           endpoints,
@@ -209,8 +288,9 @@ func SubscribeToBroker(provider models.Provider, mesheryKubeClient *mesherykube.
 	if err != nil && conn == nil {
 		return endpoint, err
 	}
+	published := false
 	defer func() {
-		if conn == nil {
+		if conn == nil || ct == nil {
 			return
 		}
 		available := make(map[string]bool)
@@ -218,12 +298,15 @@ func SubscribeToBroker(provider models.Provider, mesheryKubeClient *mesherykube.
 			available[server] = true
 		}
 		ct.ResetEndpoints(available)
+		if published && ctxID != "" && available[endpoint] {
+			ct.Set(ctxID, endpoint)
+		}
 	}()
-	conn.DeepCopyInto(brokerConn)
-	err = brokerConn.SubscribeWithChannel(MeshsyncSubject, BrokerQueue, datach)
-	if err != nil {
-		return endpoint, ErrSubscribeChannel(err)
+
+	if !brokerConn.IsEmpty() {
+		brokerConn.CloseConnection()
 	}
+	conn.DeepCopyInto(brokerConn)
 
 	err = brokerConn.Publish(RequestSubject, &brokerpkg.Message{
 		Request: &brokerpkg.RequestObject{
@@ -231,45 +314,10 @@ func SubscribeToBroker(provider models.Provider, mesheryKubeClient *mesherykube.
 		},
 	})
 
-	go getVersion(brokerConn)
-
 	if err != nil {
 		return endpoint, ErrPublishBroker(err)
 	}
+	published = true
 
 	return endpoint, nil
-}
-
-func imageVersionExtractUtil(container v1.PodTemplateSpec, containerName string) string {
-	version := ""
-	for _, container := range container.Spec.Containers {
-		if strings.Compare(container.Name, containerName) == 0 {
-			version = strings.Split(container.Image, ":")[1]
-		}
-	}
-	return version
-}
-
-func getVersion(brokerConn brokerpkg.Handler) {
-	versionch := make(chan *brokerpkg.Message)
-
-	err := brokerConn.SubscribeWithChannel("meshsync-meta", "meshery", versionch) // what is this queue used for now just using "meshery"
-
-	if err != nil {
-		logrus.Error(err.Error())
-		return
-	}
-	err = brokerConn.Publish(RequestSubject, &brokerpkg.Message{
-		Request: &brokerpkg.RequestObject{
-			Entity: "meshsync-meta",
-		},
-	})
-	if err != nil {
-		logrus.Error(err.Error())
-		return
-	}
-
-	ch := <-versionch
-	meshsyncVersion = "stable-" + ch.Object.(string)
-	fmt.Println("VERSION", meshsyncVersion)
 }

@@ -1,4 +1,4 @@
-// Copyright 2023 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,90 +16,75 @@ package system
 
 import (
 	"fmt"
-	"os"
 	"sort"
+	"strings"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	mesheryctlflags "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/flags"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 	"github.com/pkg/errors"
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
-var (
-	showProviderForAllContext bool
-	forceSetProvider          bool
-)
+type cmdProviderViewFlags struct {
+	All bool `json:"all" validate:"boolean"`
+}
+
+var providerViewFlags cmdProviderViewFlags
 
 // PrintProviderToStdout to return provider details for a context
 func PrintProviderToStdout(ctx config.Context, contextName string) string {
 	return fmt.Sprintf("Context: %v\nProvider: %v", contextName, ctx.Provider)
 }
 
+var viewProviderUsageMsg = "Usage: mesheryctl system provider view\nRun 'mesheryctl system provider view --help' to see detailed help message"
+
 var viewProviderCmd = &cobra.Command{
 	Use:   "view",
-	Short: "view provider",
-	Long:  "View provider of context in focus",
+	Short: "View provider",
+	Long: `View provider of context in focus.
+	Find more information at: https://docs.meshery.io/reference/mesheryctl/system/provider/view`,
 	Example: `
 // View current provider
 mesheryctl system provider view
 	`,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) != 0 {
-			return errors.New(utils.SystemProviderSubError("this command takes no arguments\n", "view"))
+			return utils.ErrInvalidArgument(fmt.Errorf("too many arguments specified\n\n%s", viewProviderUsageMsg))
 		}
-		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
-		if err != nil {
-			log.Fatalln(err, "error processing config")
-		}
-		focusedContext := tempContext
-		if focusedContext == "" {
-			focusedContext = mctlCfg.CurrentContext
-		}
-
-		if showProviderForAllContext {
-			for k, v := range mctlCfg.Contexts {
-				log.Println(PrintProviderToStdout(v, k))
-				log.Println()
-			}
-			log.Printf("Current Context: %v", focusedContext)
-			return nil
-		}
-
-		err = mctlCfg.SetCurrentContext(focusedContext)
-		if err != nil {
-			return err
-		}
-
-		currCtx, err := mctlCfg.GetCurrentContext()
-		if err != nil {
-			return err
-		}
-		log.Print(PrintProviderToStdout(*currCtx, focusedContext))
-		log.Println()
 		return nil
 	},
+	PreRunE: func(cmd *cobra.Command, args []string) error {
+		return mesheryctlflags.ValidateCmdFlags(cmd, &providerViewFlags)
+	},
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return viewContextDetails(cmd, providerViewFlags.All, PrintProviderToStdout)
+	},
 }
+
+var listProviderUsageMsg = "Usage: mesheryctl system provider list\nRun 'mesheryctl system provider list --help' to see detailed help message"
 
 // listProviderCmd represents the list command
 var listProviderCmd = &cobra.Command{
 	Use:   "list",
-	Short: "list available providers",
+	Short: "List available providers",
 	Long:  "List current provider and available providers",
 	Example: `
 // List all available providers
 mesheryctl system provider list
 	`,
-	SilenceUsage: true,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) != 0 {
-			return errors.New(utils.SystemProviderSubError("this command takes no arguments\n", "list"))
+			return utils.ErrInvalidArgument(fmt.Errorf("too many arguments specified\n\n%s", listProviderUsageMsg))
 		}
+		return nil
+	},
+	RunE: func(cmd *cobra.Command, args []string) error {
 
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
 
 		focusedContext := tempContext
@@ -109,22 +94,22 @@ mesheryctl system provider list
 
 		err = mctlCfg.SetCurrentContext(focusedContext)
 		if err != nil {
-			return err
+			return ErrSetCurrentContext(err)
 		}
 
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
-			return err
+			return ErrGetCurrentContext(err)
 		}
 
-		log.Printf("Current provider: %s\n", currCtx.Provider)
+		utils.Log.Infof("Current provider: %s", currCtx.Provider)
 
 		providers, err := utils.GetProviderInfo(mctlCfg)
 		if err != nil {
-			log.Fatalln("unable to fetch providers\nStart Meshery or see https://docs.meshery.io/extensibility/providers#types-of-providers")
+			return err
 		}
 
-		log.Print("Available providers:\n")
+		utils.Log.Info("Available providers:\n")
 
 		//sorting the contexts to get a consistent order on each subsequent run
 		keys := make([]string, 0, len(providers))
@@ -134,43 +119,73 @@ mesheryctl system provider list
 		sort.Strings(keys)
 
 		for _, k := range keys {
-			log.Printf("- %s", k)
+			utils.Log.Infof("- %s", k)
 		}
 
 		if currCtx.Provider == "" {
 			if tempContext == "" {
-				log.Print("\nRun `mesheryctl system provider set <provider>` to set the provider")
+				utils.Log.Info("\nRun `mesheryctl system provider set [provider]` to set the provider\n")
 			} else {
-				log.Printf("\nRun `mesheryctl system provider set <provider> --context %s` to set the provider", tempContext)
+				utils.Log.Infof("\nRun `mesheryctl system provider set [provider] --context %s` to set the provider\n", tempContext)
 			}
 		}
-		log.Println()
 		return nil
 	},
 }
 
+type cmdProviderSetFlags struct {
+	Force bool `json:"force" validate:"boolean"`
+}
+
+var providerSetFlags cmdProviderSetFlags
+
+func extractProviderArg(args []string) (string, error) {
+	if len(args) == 0 {
+		return "", utils.ErrInvalidArgument(fmt.Errorf("provider not specified"))
+	}
+	provider := strings.TrimSpace(args[0])
+	if provider == "" {
+		return "", utils.ErrInvalidArgument(fmt.Errorf("provider not specified"))
+	}
+	return provider, nil
+}
+
+// validateProviderArgs rejects missing, extra, empty, or whitespace-only
+// provider positional arguments before PreRunE or RunE execute.
+func validateProviderArgs(subcommand string) cobra.PositionalArgs {
+	return func(_ *cobra.Command, args []string) error {
+		errMsg := fmt.Sprintf("Usage: mesheryctl system provider %s [provider]\nRun 'mesheryctl system provider list' to see the available providers", subcommand)
+		if len(args) > 1 {
+			return utils.ErrInvalidArgument(fmt.Errorf("too many arguments\n\n%v", errMsg))
+		}
+		if _, err := extractProviderArg(args); err != nil {
+			return utils.ErrInvalidArgument(fmt.Errorf("provider not specified\n\n%v", errMsg))
+		}
+		return nil
+	}
+}
+
 var setProviderCmd = &cobra.Command{
-	Use:   "set <provider>",
-	Short: "set provider",
+	Use:   "set [provider]",
+	Short: "Set provider",
 	Long:  "Set provider of context in focus. Run `mesheryctl system provider list` to see the available providers.",
 	Example: `
 // Set provider
-mesheryctl system provider set <provider>
+mesheryctl system provider set [provider]
 	`,
-	Args: func(_ *cobra.Command, args []string) error {
-		const errMsg = "Usage: mesheryctl system provider set <provider>\nRun 'mesheryctl system provider list' to see the available providers\n"
-		if len(args) == 0 {
-			return fmt.Errorf("provider not specified\n\n%v", errMsg)
-		} else if len(args) > 1 {
-			return fmt.Errorf("too many arguments\n\n%v", errMsg)
-		}
-		return nil
+	Args: validateProviderArgs("set"),
+	PreRunE: func(cmd *cobra.Command, args []string) error {
+		return mesheryctlflags.ValidateCmdFlags(cmd, &providerSetFlags)
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
+		provider, err := extractProviderArg(args)
+		if err != nil {
+			return err
+		}
 
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
 
 		focusedContext := tempContext
@@ -180,78 +195,47 @@ mesheryctl system provider set <provider>
 
 		err = mctlCfg.SetCurrentContext(focusedContext)
 		if err != nil {
-			return err
+			return ErrSetCurrentContext(err)
 		}
 
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
-			return err
+			return ErrGetCurrentContext(err)
 		}
 
-		provider := args[0]
-
-		if !forceSetProvider {
-			// Verify provider
-			availableProviders, err := utils.GetProviderInfo(mctlCfg)
-
-			if err != nil {
-				log.Fatalln("unable to verify provider\nStart Meshery or see https://docs.meshery.io/extensibility/providers#types-of-providers\n\nRun `mesheryctl system provider set <provider> --force` to force set the provider")
-			} else {
-				keys := make([]string, 0, len(availableProviders))
-				isValidProvider := false
-
-				for k := range availableProviders {
-					if provider == k {
-						isValidProvider = true
-					}
-					keys = append(keys, k)
-				}
-
-				if !isValidProvider {
-					log.Error("invalid provider\nPlease specify a valid provider\n")
-
-					log.Print("Available providers:\n")
-					//sorting the contexts to get a consistent order on each subsequent run
-					sort.Strings(keys)
-					for _, k := range keys {
-						log.Printf("- %s", k)
-					}
-					os.Exit(1)
-				}
+		if !providerSetFlags.Force {
+			if err := validateProvider(mctlCfg, provider); err != nil {
+				return err
 			}
 		}
 
-		currCtx.Provider = provider
-
-		mctlCfg.Contexts[focusedContext] = *currCtx
-		viper.Set("contexts", mctlCfg.Contexts)
-		err = viper.WriteConfig()
+		err = config.WriteConfigWithContextRollback(mctlCfg, func() {
+			currCtx.Provider = provider
+			mctlCfg.Contexts[focusedContext] = *currCtx
+			viper.Set("contexts", mctlCfg.Contexts)
+		})
 		if err != nil {
-			return err
+			return ErrWriteConfig(err)
 		}
 
-		log.Infof("Provider set to %s", currCtx.Provider)
+		utils.Log.Infof("Provider set to %s", currCtx.Provider)
 		return nil
 	},
 }
 
+var runSwitchRestart = func(cmd *cobra.Command) error {
+	return restartCmd.RunE(cmd, nil)
+}
+
 var switchProviderCmd = &cobra.Command{
-	Use:   "switch <provider>",
-	Short: "switch provider and redeploy",
+	Use:   "switch [provider]",
+	Short: "Switch provider and redeploy",
 	Long:  "Switch provider of context in focus and redeploy Meshery. Run `mesheryctl system provider list` to see the available providers.",
 	Example: `
 // Switch provider and redeploy Meshery
-mesheryctl system provider switch <provider>
+mesheryctl system provider switch [provider]
 	`,
-	Args: func(_ *cobra.Command, args []string) error {
-		const errMsg = "Usage: mesheryctl system provider switch <provider>\nRun 'mesheryctl system provider list' to see the available providers\n"
-		if len(args) == 0 {
-			return fmt.Errorf("provider not specified\n\n%v", errMsg)
-		} else if len(args) > 1 {
-			return fmt.Errorf("too many arguments.\n\n%v", errMsg)
-		}
-		return nil
-	},
+	Args: validateProviderArgs("switch"),
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		//Check prerequisite
 		hcOptions := &HealthCheckOptions{
@@ -261,21 +245,37 @@ mesheryctl system provider switch <provider>
 		}
 		hc, err := NewHealthChecker(hcOptions)
 		if err != nil {
-			return errors.Wrapf(err, "failed to initialize healthchecker")
+			return ErrHealthCheckFailed(err)
 		}
 		return hc.RunPreflightHealthChecks()
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
+		provider, err := extractProviderArg(args)
+		if err != nil {
+			return err
+		}
+
 		userResponse := false
 
-		mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
+		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
 
 		focusedContext := tempContext
 		if focusedContext == "" {
 			focusedContext = mctlCfg.CurrentContext
+		}
+		// Ask the Meshery server of the context in focus for its providers. This
+		// changes only the in-memory config, not the saved current-context.
+		if err := mctlCfg.SetCurrentContext(focusedContext); err != nil {
+			return ErrSettingTemporaryContext(err)
+		}
+
+		// Check the provider before asking to replace the deployment, so an
+		// unknown provider fails without a confirmation prompt.
+		if err := validateProvider(mctlCfg, provider); err != nil {
+			return err
 		}
 
 		//skip asking confirmation if -y flag used
@@ -283,18 +283,21 @@ mesheryctl system provider switch <provider>
 			userResponse = true
 		} else {
 			// ask user for confirmation
-			userResponse = utils.AskForConfirmation("The Meshery deployment in context '" + focusedContext + "' will be replaced with a new Meshery deployment with provider set to '" + args[0] + "'. Are you sure you want to continue")
+			userResponse, err = utils.AskForConfirmation("The Meshery deployment in context '" + focusedContext + "' will be replaced with a new Meshery deployment with provider set to '" + provider + "'. Are you sure you want to continue")
+			if err != nil {
+				return err
+			}
 		}
 
 		if !userResponse {
 			return errors.New("provider switch aborted")
 		}
 
-		err = setProviderCmd.RunE(cmd, args)
+		err = setProviderCmd.RunE(cmd, []string{provider})
 		if err != nil {
 			return err
 		}
-		err = restartCmd.RunE(cmd, args)
+		err = runSwitchRestart(cmd)
 		if err != nil {
 			return err
 		}
@@ -302,24 +305,43 @@ mesheryctl system provider switch <provider>
 	},
 }
 
+// validateProvider returns an error unless provider is one of the providers
+// offered by the Meshery server.
+func validateProvider(mctlCfg *config.MesheryCtlConfig, provider string) error {
+	availableProviders, err := utils.GetProviderInfo(mctlCfg)
+	if err != nil {
+		return ErrProviderInfo(err)
+	}
+
+	if _, ok := availableProviders[provider]; !ok {
+		return ErrValidProvider()
+	}
+
+	return nil
+}
+
+var resetProviderUsageMsg = "Usage: mesheryctl system provider reset\nRun 'mesheryctl system provider reset --help' to see detailed help message"
+
 // resetProviderCmd represents the reset command
 var resetProviderCmd = &cobra.Command{
 	Use:   "reset",
-	Short: "reset provider to default",
-	Long:  "Reset provider of context in focus to default (No provider set)",
+	Short: "Clear the configured provider",
+	Long:  "Clear the configured provider for the current context. This allows users to select a provider on the next Meshery start. This clears the enforced provider so that users are presented with the provider selection UI on next start.",
 	Example: `
-// Reset provider to default
+// Clear the configured provider
 mesheryctl system provider reset
 	`,
 	SilenceUsage: true,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) != 0 {
-			return errors.New(utils.SystemProviderSubError("this command takes no arguments.\n", "reset"))
+			return utils.ErrInvalidArgument(fmt.Errorf("too many arguments specified\n\n%s", resetProviderUsageMsg))
 		}
-
+		return nil
+	},
+	RunE: func(cmd *cobra.Command, args []string) error {
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
 
 		focusedContext := tempContext
@@ -329,24 +351,24 @@ mesheryctl system provider reset
 
 		err = mctlCfg.SetCurrentContext(focusedContext)
 		if err != nil {
-			return err
+			return ErrSetCurrentContext(err)
 		}
 
 		currCtx, err := mctlCfg.GetCurrentContext()
 		if err != nil {
-			return err
+			return ErrGetCurrentContext(err)
 		}
 
-		currCtx.Provider = ""
-
-		mctlCfg.Contexts[focusedContext] = *currCtx
-		viper.Set("contexts", mctlCfg.Contexts)
-		err = viper.WriteConfig()
+		err = config.WriteConfigWithContextRollback(mctlCfg, func() {
+			currCtx.Provider = ""
+			mctlCfg.Contexts[focusedContext] = *currCtx
+			viper.Set("contexts", mctlCfg.Contexts)
+		})
 		if err != nil {
-			return err
+			return ErrWriteConfig(err)
 		}
 
-		log.Infof("Provider reset to default (No provider set)")
+		utils.Log.Info("Provider has been reset. You will be prompted to select a provider on next Meshery start. If not, log out or clear existing browser sessions.")
 		return nil
 	},
 }
@@ -362,10 +384,10 @@ mesheryctl system provider view
 // To list all available providers
 mesheryctl system provider list
 // To set a provider
-mesheryctl system provider set <provider>
+mesheryctl system provider set [provider]
 // To switch provider and redeploy Meshery
-mesheryctl system provider switch <provider>
-// To reset provider to default
+mesheryctl system provider switch [provider]
+// To clear the configured provider
 mesheryctl system provider reset
 	`,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -377,7 +399,7 @@ mesheryctl system provider reset
 		}
 		_, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
 		err = viewProviderCmd.RunE(cmd, args)
 		if err != nil {
@@ -392,7 +414,7 @@ mesheryctl system provider reset
 }
 
 func init() {
-	viewProviderCmd.Flags().BoolVarP(&showProviderForAllContext, "all", "a", false, "Show provider for all contexts")
-	setProviderCmd.Flags().BoolVarP(&forceSetProvider, "force", "f", false, "Force set provider")
+	viewProviderCmd.Flags().BoolVarP(&providerViewFlags.All, "all", "a", false, "Show provider for all contexts")
+	setProviderCmd.Flags().BoolVarP(&providerSetFlags.Force, "force", "f", false, "Force set provider")
 	providerCmd.AddCommand(viewProviderCmd, listProviderCmd, setProviderCmd, switchProviderCmd, resetProviderCmd)
 }

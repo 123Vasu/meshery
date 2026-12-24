@@ -1,15 +1,29 @@
+// Copyright Meshery Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package system
 
 import (
-	"os"
+	"fmt"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/pkg/errors"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-
-	log "github.com/sirupsen/logrus"
 )
+
+var logoutUsageMsg = "Usage: mesheryctl system logout [flags]\nRun 'mesheryctl system logout --help' to see detailed help message"
 
 var logoutCmd = &cobra.Command{
 	Use:   "logout",
@@ -18,7 +32,12 @@ var logoutCmd = &cobra.Command{
 Remove authentication for Meshery Server
 
 This command removes the authentication token from the user's filesystem`,
-	Args: cobra.MinimumNArgs(0),
+	Args: func(_ *cobra.Command, args []string) error {
+		if len(args) != 0 {
+			return utils.ErrInvalidArgument(fmt.Errorf("unexpected argument(s): %q\n\n%s", args, logoutUsageMsg))
+		}
+		return nil
+	},
 	Example: `
 // Logout current session with your Meshery Provider.
 mesheryctl system logout
@@ -26,22 +45,25 @@ mesheryctl system logout
 	RunE: func(cmd *cobra.Command, args []string) error {
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			return errors.Wrap(err, "error processing config")
+			return err
+		}
+
+		// if a temp context is set using the -c flag, use it as the current context
+		if err := mctlCfg.SetCurrentContext(tempContext); err != nil {
+			return ErrGetCurrentContext(err)
 		}
 
 		token, err := mctlCfg.GetTokenForContext(mctlCfg.GetCurrentContextName())
 		if err != nil {
-			log.Error("failed to find token path for the current context")
-			return nil
+			return ErrGetCurrentContext(err)
 		}
 
 		// Replace the content of the token file with empty content
-		if err := os.WriteFile(token.GetLocation(), []byte{}, 0666); err != nil {
-			log.Error("logout failed: ", err)
-			return nil
+		if err := utils.WriteTokenFile(token.GetLocation(), []byte{}); err != nil {
+			return ErrLogout(err)
 		}
 
-		log.Println("successfully logged out")
+		utils.Log.Info("logged out")
 		return nil
 	},
 }

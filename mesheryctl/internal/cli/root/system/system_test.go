@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 )
 
 func TestSystemCmdIntegration(t *testing.T) {
@@ -136,7 +136,7 @@ func TestSystemCmdIntegration(t *testing.T) {
 			t.Logf("Performing %s", tt.Action)
 			err := SystemCmd.Execute()
 			if err != nil {
-				t.Fatal(err)
+				t.Error("Error in executing command", err)
 			}
 
 			t.Logf("Meshery %sed", tt.Action)

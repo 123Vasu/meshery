@@ -1,38 +1,71 @@
 package patterns
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"strings"
 	"sync"
 
-	"github.com/gofrs/uuid"
-	"github.com/layer5io/meshery/server/meshes"
-	"github.com/layer5io/meshery/server/models/pattern/patterns/application"
-	"github.com/layer5io/meshery/server/models/pattern/patterns/k8s"
-	"github.com/layer5io/meshkit/models/oam/core/v1alpha1"
-	"github.com/layer5io/meshkit/utils/events"
-	"github.com/layer5io/meshkit/utils/kubernetes"
+	"github.com/meshery/meshery/server/models"
+	_models "github.com/meshery/meshkit/models/meshmodel/core/v1beta1"
+
+	"github.com/meshery/meshery/server/models/pattern/patterns/k8s"
+	patternutils "github.com/meshery/meshery/server/models/pattern/utils"
+	"github.com/meshery/meshkit/utils/kubernetes"
+	"github.com/meshery/schemas/models/v1beta1/connection"
+	"github.com/meshery/schemas/models/v1beta2/component"
 )
 
-func ProcessOAM(kconfigs []string, oamComps []string, oamConfig string, isDel bool, eb *events.EventStreamer) (string, error) {
-	var comps []v1alpha1.Component
-	var config v1alpha1.Configuration
+type DeploymentMessagePerComp struct {
+	Kind       string
+	Model      string
+	CompName   string
+	Success    bool
+	DesignName string
+	Message    string
+	Metadata   map[string]interface{}
+	Error      error
 
-	for _, oamComp := range oamComps {
-		var comp v1alpha1.Component
-		if err := json.Unmarshal([]byte(oamComp), &comp); err != nil {
-			return "", err
-		}
+	// IsPrerequisite marks an outcome reported for the prerequisites a
+	// component needs rather than for the component itself.
+	//
+	// Installing prerequisites is deliberately fail-forward - what a component
+	// needs may already be present in the cluster - and the component is
+	// applied either way. A failed install therefore carries Success: false
+	// like any other entry, and this flag is the only thing telling the two
+	// apart: whatever decides whether the components that depend on this one
+	// may proceed has to skip the entries carrying it, or a component that did
+	// deploy ends up withholding its dependents.
+	IsPrerequisite bool
+}
 
-		comps = append(comps, comp)
+type DeploymentMessagePerContext struct {
+	Summary    []DeploymentMessagePerComp
+	SystemName string
+	Location   string
+}
+
+func Process(ctx context.Context, kconfigs []string, componets []component.ComponentDefinition, isDel bool, patternName string, ec *models.Broadcast, userID string, provider models.Provider, connection connection.Connection, skipCrdAndOperator, upgradeExistingRelease bool) ([]DeploymentMessagePerContext, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
-	if err := json.Unmarshal([]byte(oamConfig), &config); err != nil {
-		return "", err
+	action := "deploy"
+	if isDel {
+		action = "undeploy"
 	}
 
-	var msgs []string
+	depHandler, err := _models.NewDependencyHandler(connection.Kind)
+	if err != nil {
+		return nil, err
+	}
+
+	msgs := make([]DeploymentMessagePerContext, 0)
+	var msgsMx sync.Mutex
+
 	var errs []error
 	var kclis []*kubernetes.Client
 	for _, config := range kconfigs {
@@ -43,107 +76,95 @@ func ProcessOAM(kconfigs []string, oamComps []string, oamConfig string, isDel bo
 		}
 		kclis = append(kclis, cli)
 	}
+
 	var wg sync.WaitGroup
 	for _, kcli := range kclis {
 		wg.Add(1)
 		go func(kcli *kubernetes.Client) {
 			defer wg.Done()
-			id, _ := uuid.NewV4()
-			for _, comp := range comps {
-				var req meshes.EventsResponse
-				if comp.Spec.Model == "core" || comp.Spec.Type == "Application" { //TODO: Remove second condition once "core" is added to MeshModels
-					if err := application.Deploy(kcli, comp, config, isDel); err != nil {
-						var summary string
-						if isDel {
-							summary = "Error undeploying application: " + comp.Name
-						} else {
-							summary = "Error deploying application: " + comp.Name
-						}
-						req = meshes.EventsResponse{
-							Component:     "core",
-							ComponentName: "Meshery",
-							EventType:     meshes.EventType_ERROR,
-							Summary:       summary,
-							Details:       err.Error(),
-							OperationId:   id.String(),
-						}
-						errs = append(errs, err)
-						eb.Publish(&req)
-						continue
-					} else {
-						if !isDel {
-							req = meshes.EventsResponse{
-								Component:     "core",
-								ComponentName: "Meshery",
-								EventType:     meshes.EventType_INFO,
-								Summary:       "Deployed application: " + comp.Name,
-								OperationId:   id.String(),
-							}
-							msgs = append(msgs, "Deployed application: "+comp.Name)
-						} else {
-							req = meshes.EventsResponse{
-								Component:     "core",
-								ComponentName: "Meshery",
-								EventType:     meshes.EventType_INFO,
-								Summary:       "Deleted application: " + comp.Name,
-								OperationId:   id.String(),
-							}
 
-							msgs = append(msgs, "Deleted application: "+comp.Name)
-						}
+			msgsPerComp := make([]DeploymentMessagePerComp, 0)
+			for _, comp := range componets {
+				if err := ctx.Err(); err != nil {
+					_msg := DeploymentMessagePerComp{
+						Kind:       comp.Component.Kind,
+						Model:      comp.Model.Name,
+						CompName:   comp.DisplayName,
+						Success:    false,
+						DesignName: patternName,
+						Message:    fmt.Sprintf("Cancelled %sing %s/%s", action, patternName, comp.DisplayName),
+						Error:      err,
 					}
-					eb.Publish(&req)
+					msgsPerComp = append(msgsPerComp, _msg)
 					continue
-				} else {
-					//All other components will be handled directly by Kubernetes
-					//TODO: Add a Mapper utility function which carries the logic for X hosts can handle Y components under Z circumstances.
-					if err := k8s.Deploy(kcli, comp, config, isDel); err != nil {
-						errs = append(errs, err)
-						var summary string
-						if isDel {
-							summary = fmt.Sprintf("error deploying %s: %s", strings.TrimSuffix(comp.Spec.Type, ".K8s"), comp.Name)
-						} else {
-							summary = fmt.Sprintf("error undeploying %s: %s", strings.TrimSuffix(comp.Spec.Type, ".K8s"), comp.Name)
-						}
-						req = meshes.EventsResponse{
-							Component:     "core",
-							ComponentName: "Kubernetes",
-							EventType:     meshes.EventType_ERROR,
-							Summary:       summary,
-							Details:       err.Error(),
-							OperationId:   id.String(),
-						}
-						eb.Publish(&req)
-						continue
-					} else {
-						if !isDel {
-							req = meshes.EventsResponse{
-								Component:     "core",
-								ComponentName: "Kubernetes",
-								EventType:     meshes.EventType_INFO,
-								Summary:       fmt.Sprintf("Deployed %s: %s", strings.TrimSuffix(comp.Spec.Type, ".K8s"), comp.Name),
-								OperationId:   id.String(),
-							}
-							msgs = append(msgs, fmt.Sprintf("Deployed %s: %s", strings.TrimSuffix(comp.Spec.Type, ".K8s"), comp.Name))
-						} else {
-							req = meshes.EventsResponse{
-								Component:     "core",
-								ComponentName: "Kubernetes",
-								EventType:     meshes.EventType_INFO,
-								Summary:       fmt.Sprintf("Deleted %s: %s", strings.TrimSuffix(comp.Spec.Type, ".K8s"), comp.Name),
-								OperationId:   id.String(),
-							}
-							msgs = append(msgs, fmt.Sprintf("Deleted %s: %s", strings.TrimSuffix(comp.Spec.Type, ".K8s"), comp.Name))
-						}
+				}
+
+				if !skipCrdAndOperator && depHandler != nil && comp.Model.Name != (_models.Kubernetes{}).String() {
+					deploymentMsg := DeploymentMessagePerComp{
+						Kind:           comp.Component.Kind,
+						Model:          comp.Model.Name,
+						CompName:       comp.DisplayName,
+						Success:        true,
+						DesignName:     patternName,
+						IsPrerequisite: true,
 					}
 
-					eb.Publish(&req)
+					// Deploys resources that are required inside cluster for successful deployment of the design.
+					// meshkit's DependencyHandler.HandleDependents takes
+					// *v1beta3/component.ComponentDefinition (the registry-
+					// canonical casing); PatternFile.Components pins
+					// v1beta2/component, so we bridge just at the meshkit
+					// boundary rather than holding v1beta3 everywhere.
+					v1beta3Comp := patternutils.ComponentV1beta2ToV1beta3(&comp)
+					result, err := depHandler.HandleDependents(*v1beta3Comp, kcli, !isDel, upgradeExistingRelease)
+					// If dependencies were not resolved fail forward, there can be case that dependency already exist in the cluster.
+					//
+					// The failure stays on this component's own summary entry and is
+					// deliberately not returned from Process: the error Process returns
+					// means the design could not be dispatched at all, and a component
+					// that goes on to apply successfully must not be treated as failed.
+					deploymentMsg.Message = result
+					if err != nil {
+						deploymentMsg.Success = false
+						deploymentMsg.Error = err
+					}
+					msgsPerComp = append(msgsPerComp, deploymentMsg)
 				}
+				//All other components will be handled directly by Kubernetes
+				//TODO: Add a Mapper utility function which carries the logic for X hosts can handle Y components under Z circumstances.
+
+				_msg := DeploymentMessagePerComp{
+					Kind:       comp.Component.Kind,
+					Model:      comp.Model.Name,
+					CompName:   comp.DisplayName,
+					Success:    true,
+					DesignName: patternName,
+					Message:    fmt.Sprintf("%sed %s/%s", action, patternName, comp.DisplayName),
+				}
+
+				if err := k8s.Deploy(ctx, kcli, comp, isDel); err != nil {
+					_msg.Message = fmt.Sprintf("Error %sing %s/%s", action, patternName, comp.DisplayName)
+					_msg.Error = err
+					_msg.Success = false
+				}
+				msgsPerComp = append(msgsPerComp, _msg)
 			}
+
+			msgsMx.Lock()
+			msgs = append(msgs, DeploymentMessagePerContext{
+				Summary:    msgsPerComp,
+				SystemName: kcli.RestConfig.ServerName,
+				Location:   kcli.RestConfig.Host,
+			})
+			msgsMx.Unlock()
+
 		}(kcli)
 	}
 	wg.Wait()
-	return strings.Join(msgs, "\n"), mergeErrors(errs)
+	if err := ctx.Err(); err != nil {
+		return msgs, err
+	}
+	return msgs, mergeErrors(errs)
 }
 
 func mergeErrors(errs []error) error {
@@ -157,5 +178,5 @@ func mergeErrors(errs []error) error {
 		return nil
 	}
 
-	return fmt.Errorf(strings.Join(msgs, "\n"))
+	return fmt.Errorf("%s", strings.Join(msgs, "\n"))
 }

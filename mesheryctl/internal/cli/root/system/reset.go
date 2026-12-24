@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,55 +17,61 @@ package system
 import (
 	"fmt"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
-	"github.com/pkg/errors"
-
-	log "github.com/sirupsen/logrus"
-
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
+
+var linkDocReset = map[string]string{
+	"link":    "![reset-usage](../../../images/reset.png)",
+	"caption": "Usage of mesheryctl system reset",
+}
 
 // resetCmd represents the reset command
 var resetCmd = &cobra.Command{
 	Use:   "reset",
 	Short: "Reset Meshery's configuration",
-	Long:  `Reset Meshery to it's default configuration.`,
+	Long: `Reset Meshery to its default configuration.
+	Find more information at: https://docs.meshery.io/reference/mesheryctl/system/reset`,
 	Example: `
 // Resets meshery.yaml file with a copy from Meshery repo
 mesheryctl system reset
-
-! Refer below image link for usage
-* Usage of mesheryctl system reset
-# ![reset-usage](/assets/img/mesheryctl/reset.png)
 	`,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	Annotations: linkDocReset,
+	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) != 0 {
-			return errors.New(utils.SystemLifeCycleError(fmt.Sprintf("this command takes no arguments. See '%s --help' for more information.\n", cmd.CommandPath()), "reset"))
+			return utils.ErrInvalidArgument(fmt.Errorf("this command takes no arguments. See '%s --help' for more information", cmd.CommandPath()))
 		}
+		return nil
+	},
+	RunE: func(cmd *cobra.Command, args []string) error {
 		return resetMesheryConfig()
 	},
 }
 
 // resets meshery config, skips conirmation if skipConfirmation is true
 func resetMesheryConfig() error {
+	var err error
 	userResponse := false
 	if utils.SilentFlag {
 		userResponse = true
 	} else {
 		// ask user for confirmation
-		userResponse = utils.AskForConfirmation("Meshery config file will be reset to system defaults. Are you sure you want to continue")
+		userResponse, err = utils.AskForConfirmation("Meshery config file will be reset to system defaults. Are you sure you want to continue")
+		if err != nil {
+			return err
+		}
 	}
 	if !userResponse {
-		log.Info("Reset aborted.")
+		utils.Log.Info("Reset aborted.")
 		return nil
 	}
 
 	// Get viper instance used for context
 	mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 	if err != nil {
-		return ErrProcessingMctlConfig(err)
+		return err
 	}
 	// get the platform, channel and the version of the current context
 	// if a temp context is set using the -c flag, use it as the current context
@@ -81,25 +87,47 @@ func resetMesheryConfig() error {
 		return ErrRetrievingCurrentContext(err)
 	}
 
-	log.Info("Meshery resetting...\n")
-	log.Printf("Current Context: %s", mctlCfg.GetCurrentContextName())
-	log.Printf("Channel: %s", currCtx.GetChannel())
-	log.Printf("Version: %s", currCtx.GetVersion())
-	log.Printf("Platform: %s\n", currCtx.GetPlatform())
+	utils.Log.Info("Meshery resetting...\n")
+	utils.Log.Infof("Current Context: %s", mctlCfg.GetCurrentContextName())
+	utils.Log.Infof("Channel: %s", currCtx.GetChannel())
+	utils.Log.Infof("Version: %s", currCtx.GetVersion())
+	utils.Log.Infof("Platform: %s\n", currCtx.GetPlatform())
 
 	// Reset the config file to the default context
-	defaultContext := utils.TemplateContext
-	defaultContext.Platform = currCtx.Platform
-	err = config.AddContextToConfig(mctlCfg.GetCurrentContextName(), defaultContext, utils.DefaultConfigPath, true, true)
+	err = resetContextInConfig(mctlCfg.GetCurrentContextName(), currCtx.Platform)
 	if err != nil {
 		return ErrSettingDefaultContextToConfig(err)
 	}
 
-	if err = fetchManifests(mctlCfg); err != nil {
+	// Reload configuration from viper to reflect the reset context
+	mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
+	if err != nil {
 		return err
 	}
 
-	return nil
+	// If a temporary context was set via -c/--context, re-apply it to the refreshed in-memory config
+	if tempContext != "" {
+		err = mctlCfg.SetCurrentContext(tempContext)
+		if err != nil {
+			return ErrSettingTemporaryContext(err)
+		}
+	}
+
+	return fetchManifestsFunc(mctlCfg)
+}
+
+// fetchManifestsFunc allows tests to observe or mock manifest fetching without network calls.
+var fetchManifestsFunc = fetchManifests
+
+// resetContextInConfig replaces the named context with the default context,
+// keeping its platform. It writes to the meshconfig the command runs with:
+// the file given by --config, or the default meshconfig.
+func resetContextInConfig(contextName, platform string) error {
+	defaultContext := utils.TemplateContext
+	defaultContext.Platform = platform
+	// Leave current-context as it is: a context picked with --context is only
+	// used for this command, and without --context it already is the current one.
+	return config.AddContextToConfig(contextName, defaultContext, utils.GetActiveConfigPath(), false, true)
 }
 
 // Fetches manifests for meshery components based on the current context
@@ -110,32 +138,32 @@ func fetchManifests(mctlCfg *config.MesheryCtlConfig) error {
 	}
 
 	switch currCtx.GetPlatform() {
-	case "docker":
+	case platformDocker:
 
-		log.Printf("Fetching default docker-compose file as per current-context: %s...", mctlCfg.GetCurrentContextName())
+		utils.Log.Infof("Fetching default docker-compose file as per current-context: %s...", mctlCfg.GetCurrentContextName())
 		err = utils.DownloadDockerComposeFile(currCtx, true)
 		if err != nil {
-			return ErrDownloadFile(err, utils.DockerComposeFile)
+			return utils.ErrDownloadFile(err, utils.DockerComposeFile)
 		}
 
 		err = utils.CreateManifestsFolder()
 
 		if err != nil {
-			return ErrCreateManifestsFolder(err)
+			return utils.ErrCreateManifestsFolder(err)
 		}
 
-		log.Printf("...fetching Meshery Operator manifests for Kubernetes...")
+		utils.Log.Infof("...fetching Meshery Operator manifests for Kubernetes...")
 		err = utils.DownloadOperatorManifest()
 
 		if err != nil {
-			return ErrDownloadFile(err, "operator manifest")
+			return utils.ErrDownloadFile(err, "operator manifest")
 		}
 
-		log.Info("...meshconfig (" + utils.DockerComposeFile + ") now reset to default settings.")
+		utils.Log.Info("...meshconfig (" + utils.DockerComposeFile + ") now reset to default settings.")
 
-	case "kubernetes":
+	case platformKubernetes:
 
-		log.Printf("Fetching Meshery Server and Meshery Operator manifests for  %s context...", mctlCfg.GetCurrentContextName())
+		utils.Log.Infof("Fetching Meshery Server and Meshery Operator manifests for  %s context...", mctlCfg.GetCurrentContextName())
 		// fetch the manifest files corresponding to the version specified
 		_, err := utils.FetchManifests(currCtx)
 
@@ -143,10 +171,10 @@ func fetchManifests(mctlCfg *config.MesheryCtlConfig) error {
 			return err
 		}
 
-		log.Info("...meshconfig has been reset to default settings.")
+		utils.Log.Info("...meshconfig has been reset to default settings.")
 
 	default:
-		return fmt.Errorf("the platform %s is not supported currently. The supported platforms are:\ndocker\nkubernetes\nPlease check %s/config.yaml file", currCtx.Platform, utils.MesheryFolder)
+		return ErrUnsupportedPlatform(currCtx.Platform, utils.MesheryFolder)
 	}
 
 	return nil

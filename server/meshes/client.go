@@ -3,7 +3,6 @@ package meshes
 import (
 	context "context"
 
-	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -15,7 +14,7 @@ type MeshClient struct {
 }
 
 // CreateClient creates a MeshClient for the given params
-func CreateClient(ctx context.Context, meshLocationURL string) (*MeshClient, error) {
+func CreateClient(_ context.Context, meshLocationURL string) (*MeshClient, error) {
 	var opts []grpc.DialOption
 	// creds, err := credentials.NewClientTLSFromFile(*caFile, *serverHostOverride)
 	// 	if err != nil {
@@ -25,9 +24,9 @@ func CreateClient(ctx context.Context, meshLocationURL string) (*MeshClient, err
 	// } else {
 	opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	// }
-	conn, err := grpc.Dial(meshLocationURL, opts...)
+	conn, err := grpc.NewClient(meshLocationURL, opts...)
 	if err != nil {
-		logrus.Errorf("fail to dial: %v", err)
+		return nil, err
 	}
 
 	mClient := NewMeshServiceClient(conn)

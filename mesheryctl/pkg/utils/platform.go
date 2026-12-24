@@ -14,31 +14,106 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/constants"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/constants"
 
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
-
 	"gopkg.in/yaml.v2"
 
+	meshkitutils "github.com/meshery/meshkit/utils"
+	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
+	"github.com/meshery/meshkit/utils/walker"
 	v1core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	meshkitutils "github.com/layer5io/meshkit/utils"
-	meshkitkube "github.com/layer5io/meshkit/utils/kubernetes"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/client-go/kubernetes"
+	typedappsv1 "k8s.io/client-go/kubernetes/typed/apps/v1"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 var (
 	// ManifestsFolder is where the Kubernetes manifests are stored
 	ManifestsFolder = "manifests"
 	ReleaseTag      string
+	githubBaseURL   = "https://api.github.com"
 )
+
+type K8sCompose struct {
+	APIVersion interface{} `yaml:"apiVersion,omitempty"`
+	Kind       string      `yaml:"kind,omitempty"`
+	Metadata   interface{} `yaml:"metadata,omitempty"`
+	Spec       Spec        `yaml:"spec,omitempty"`
+	Status     interface{} `yaml:"status,omitempty"`
+}
+
+type Spec struct {
+	Replicas int         `yaml:"replicas,omitempty"`
+	Selector interface{} `yaml:"selector,omitempty"`
+	Strategy interface{} `yaml:"strategy,omitempty"`
+	Template Template    `yaml:"template,omitempty"`
+}
+
+type Template struct {
+	Metadata interface{}  `yaml:"metadata,omitempty"`
+	Spec     TemplateSpec `yaml:"spec,omitempty"`
+}
+
+type TemplateSpec struct {
+	ServiceAccount     string       `yaml:"serviceAccount,omitempty"`
+	ServiceAccountName string       `yaml:"serviceAccountName,omitempty"`
+	Containers         []Containers `yaml:"containers,omitempty"`
+	RestartPolicy      string       `yaml:"restartPolicy,omitempty"`
+}
+
+type Containers struct {
+	Env             interface{}      `yaml:"env,omitempty"`
+	Image           string           `yaml:"image,omitempty"`
+	ImagePullPolicy string           `yaml:"imagePullPolicy"`
+	Name            string           `yaml:"name,omitempty"`
+	Ports           []map[string]int `yaml:"ports,omitempty"`
+	Resources       interface{}      `yaml:"resources,omitempty"`
+}
+
+type DockerCompose struct {
+	Version  string             `yaml:"version,omitempty"`
+	Services map[string]Service `yaml:"services,omitempty"`
+	Volumes  Volumes            `yaml:"volumes,omitempty"`
+}
+type Service struct {
+	Image       string   `yaml:"image,omitempty"`
+	Labels      []string `yaml:"labels,omitempty"`
+	Environment []string `yaml:"environment,omitempty"`
+	Volumes     []string `yaml:"volumes,omitempty"`
+	Ports       []string `yaml:"ports,omitempty"`
+	Command     []string `yaml:"command,omitempty"`
+}
+
+type Volumes struct {
+	MesheryConfig interface{} `yaml:"meshery-config,omitempty"`
+}
+
+type ManifestList struct {
+	SHA       string     `json:"sha,omitempty"`
+	URL       string     `json:"url,omitempty"`
+	Tree      []Manifest `json:"tree,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
+}
+
+type Manifest struct {
+	Path string      `json:"path,omitempty"`
+	Mode string      `json:"mode,omitempty"`
+	Typ  string      `json:"type,omitempty"`
+	SHA  string      `json:"sha,omitempty"`
+	Size json.Number `json:"size,omitempty"`
+	URL  string      `json:"url,omitempty"`
+}
 
 // GetManifestTreeURL returns the manifest tree url based on version
 func GetManifestTreeURL(version string) (string, error) {
-	url := "https://api.github.com/repos/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/git/trees/" + version + "?recursive=1"
+	url := githubBaseURL + "/repos/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/git/trees/" + version + "?recursive=1"
 	resp, err := http.Get(url)
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to make GET request to %s", url)
@@ -48,6 +123,10 @@ func GetManifestTreeURL(version string) (string, error) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to read response body")
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", ErrGitHubAPIResponse(resp.StatusCode, url, string(body))
 	}
 
 	var manLis ManifestList
@@ -75,6 +154,10 @@ func ListManifests(url string) ([]Manifest, error) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to read response body")
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, ErrGitHubAPIResponse(resp.StatusCode, url, string(body))
 	}
 
 	var manLis ManifestList
@@ -105,7 +188,7 @@ func DownloadManifests(manifestArr []Manifest, rawManifestsURL string) error {
 			// download the manifest files to ~/.meshery/manifests folder
 			filepath := filepath.Join(MesheryFolder, ManifestsFolder, manifest.Path)
 			if err := meshkitutils.DownloadFile(filepath, manifestFile); err != nil {
-				return errors.Wrapf(err, SystemError(fmt.Sprintf("failed to download %s file from %s", filepath, manifestFile)))
+				return errors.Wrapf(err, "failed to download %s file from %s", filepath, manifestFile)
 			}
 		}
 	}
@@ -117,43 +200,56 @@ func DownloadOperatorManifest() error {
 	operatorFilepath := filepath.Join(MesheryFolder, ManifestsFolder, MesheryOperator)
 	err := meshkitutils.DownloadFile(operatorFilepath, OperatorURL)
 	if err != nil {
-		return errors.Wrapf(err, SystemError(fmt.Sprintf("failed to download %s file from %s operator file", operatorFilepath, MesheryOperator)))
+		return errors.Wrapf(err, "failed to download %s file from %s operator file", operatorFilepath, MesheryOperator)
 	}
 
 	brokerFilepath := filepath.Join(MesheryFolder, ManifestsFolder, MesheryOperatorBroker)
 	err = meshkitutils.DownloadFile(brokerFilepath, BrokerURL)
 	if err != nil {
-		return errors.Wrapf(err, SystemError(fmt.Sprintf("failed to download %s file from %s operator file", brokerFilepath, MesheryOperatorBroker)))
+		return errors.Wrapf(err, "failed to download %s file from %s operator file", brokerFilepath, MesheryOperatorBroker)
 	}
 
 	meshsyncFilepath := filepath.Join(MesheryFolder, ManifestsFolder, MesheryOperatorMeshsync)
 	err = meshkitutils.DownloadFile(meshsyncFilepath, MeshsyncURL)
 	if err != nil {
-		return errors.Wrapf(err, SystemError(fmt.Sprintf("failed to download %s file from %s operator file", meshsyncFilepath, MesheryOperatorMeshsync)))
+		return errors.Wrapf(err, "failed to download %s file from %s operator file", meshsyncFilepath, MesheryOperatorMeshsync)
 	}
 
 	return nil
 }
 
-// returns the Channel and Version given a context
+// GetChannelAndVersion returns the Channel and Version given a context
 func GetChannelAndVersion(currCtx *(config.Context)) (string, string, error) {
 	var version, channel string
-	var err error
-
 	version = currCtx.GetVersion()
 	channel = currCtx.GetChannel()
 	if version == "latest" {
 		if channel == "edge" {
 			version = "master"
 		} else {
-			version, err = GetLatestStableReleaseTag()
+			versions, err := meshkitutils.GetLatestReleaseTagsSorted(constants.GetMesheryGitHubOrg(), constants.GetMesheryGitHubRepo())
 			if err != nil {
 				return "", "", err
 			}
+			if len(versions) == 0 {
+				return "", "", fmt.Errorf("no versions found")
+			}
+			version = versions[len(versions)-1]
 		}
 	}
-
 	return channel, version, nil
+}
+
+// splitImage returns the repository and tag of an image reference.
+// The tag is empty when the image has no tag (including digest-only images).
+func splitImage(image string) (repo, tag string) {
+	if i := strings.Index(image, "@"); i >= 0 {
+		image = image[:i]
+	}
+	if c := strings.LastIndex(image, ":"); c > strings.LastIndex(image, "/") {
+		return image[:c], image[c+1:]
+	}
+	return image, ""
 }
 
 func GetDeploymentVersion(filePath string) (string, error) {
@@ -179,15 +275,27 @@ func GetDeploymentVersion(filePath string) (string, error) {
 		return "", fmt.Errorf("unable to unmarshal config %s | %s", MesheryDeployment, err)
 	}
 
-	image := compose.Spec.Template.Spec.Containers[0].Image
-	spliter := strings.Split(image, ":")
-	version := strings.Split(spliter[1], "-")[1]
+	if len(compose.Spec.Template.Spec.Containers) == 0 {
+		return "", errors.New("deployment spec contains no containers")
+	}
 
-	return version, nil
+	image := compose.Spec.Template.Spec.Containers[0].Image
+	_, tag := splitImage(image)
+	if tag == "" {
+		return "", fmt.Errorf("invalid image format %q: missing tag", image)
+	}
+	if prefix, rest, found := strings.Cut(tag, "-"); found && (prefix == "stable" || prefix == "edge") {
+		if rest == "" {
+			return "", fmt.Errorf("invalid image format %q: empty version", image)
+		}
+		return rest, nil
+	}
+
+	return tag, nil
 }
 
 // CanUseCachedOperatorManifests returns an error if it is not possible to use cached operator manifests
-func CanUseCachedOperatorManifests(currCtx *(config.Context)) error {
+func CanUseCachedOperatorManifests(_ *config.Context) error {
 	if _, err := os.Stat(filepath.Join(MesheryFolder, ManifestsFolder, MesheryOperator)); os.IsNotExist(err) {
 		return errors.New("operator manifest file does not exist")
 	}
@@ -248,67 +356,77 @@ func CanUseCachedManifests(currCtx *(config.Context)) error {
 	return nil
 }
 
-// FetchManifests is a wrapper function that identifies the required manifest files as downloads them
-func FetchManifests(currCtx *(config.Context)) ([]Manifest, error) {
+// FetchManifests is a wrapper function that identifies and downloads the required manifest files
+func FetchManifests(currCtx *config.Context) ([]Manifest, error) {
+	// Get version information
 	_, version, err := GetChannelAndVersion(currCtx)
 	if err != nil {
-		return []Manifest{}, err
+		return []Manifest{}, ErrGetChannelVersion(err)
+	}
+	log.Infof("Retrieved version information: %s", version)
+
+	log.Debug("Fetching required Kubernetes manifest files...")
+
+	// Create manifests folder first
+	if err := CreateManifestsFolder(); err != nil {
+		return nil, ErrCreateManifestsFolder(err)
+	}
+	log.Debug("Successfully created manifests folder")
+
+	// Store downloaded manifest information
+	var downloadedManifests []Manifest
+
+	// Create Github Walker instance
+	gitWalker := walker.NewGithub().
+		Owner(constants.GetMesheryGitHubOrg()).
+		Repo(constants.GetMesheryGitHubRepo()).
+		Branch(version).
+		Root("install/deployment_yamls/k8s/**")
+
+	log.Debugf("Initialized GitHub walker with org: %s, repo: %s, branch: %s",
+		constants.GetMesheryGitHubOrg(),
+		constants.GetMesheryGitHubRepo(),
+		version)
+
+	// Register file interceptor to handle manifest files
+	gitWalker.RegisterFileInterceptor(func(content walker.GithubContentAPI) error {
+		// Create the local file path
+		localPath := filepath.Join(MesheryFolder, ManifestsFolder, content.Name)
+		log.Debugf("Attempting to download manifest to: %s", localPath)
+
+		if err := meshkitutils.DownloadFile(localPath, content.DownloadURL); err != nil {
+			return ErrDownloadFile(err, content.Name)
+		}
+
+		// Store manifest information thread-safely
+		downloadedManifests = append(downloadedManifests, Manifest{
+			Path: content.Path,
+			Size: json.Number(fmt.Sprintf("%d", content.Size)),
+			SHA:  content.SHA,
+			URL:  content.URL,
+		})
+		log.Debugf("Downloaded manifest: %s (size: %d bytes)", content.Name, content.Size)
+		return nil
+	})
+
+	// Log the source of manifests
+	gitHubFolder := fmt.Sprintf("https://github.com/%s/%s/tree/%s/install/deployment_yamls/k8s",
+		constants.GetMesheryGitHubOrg(),
+		constants.GetMesheryGitHubRepo(),
+		version)
+	log.Info("Downloading manifest files from ", gitHubFolder)
+
+	// Start the walking process
+	if err := gitWalker.Walk(); err != nil {
+		return nil, ErrWalkManifests(err)
 	}
 
-	log.Debug("fetching required Kubernetes manifest files...")
-	// get correct minfestsURL based on version
-	manifestsURL, err := GetManifestTreeURL(version)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to make GET request")
-	}
-	// pick all the manifest files stored in minfestsURL
-	manifests, err := ListManifests(manifestsURL)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to make GET request")
+	if len(downloadedManifests) == 0 {
+		return nil, ErrNoManifestFilesFound(gitHubFolder)
 	}
 
-	err = CreateManifestsFolder()
-
-	if err != nil {
-		return nil, err
-	}
-
-	gitHubFolder := "https://github.com/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/tree/" + version + "/install/deployment_yamls/k8s"
-	log.Info("downloading manifest files from ", gitHubFolder)
-
-	// download all the manifest files to the ~/.meshery/manifests folder
-	rawManifestsURL := "https://raw.githubusercontent.com/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/" + version + "/install/deployment_yamls/k8s/"
-	err = DownloadManifests(manifests, rawManifestsURL)
-
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to download manifests")
-	}
-
-	return manifests, nil
-}
-
-// GetLatestStableReleaseTag fetches and returns the latest release tag from GitHub
-func GetLatestStableReleaseTag() (string, error) {
-	url := "https://github.com/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/releases/latest"
-	resp, err := http.Get(url)
-	if err != nil {
-		return "", errors.Wrapf(err, "failed to make GET request to %s", url)
-	}
-	defer SafeClose(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		return "", errors.New("failed to get latest stable release tag")
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", errors.Wrap(err, "failed to read response body")
-	}
-	re := regexp.MustCompile("/releases/tag/(.*?)\"")
-	releases := re.FindAllString(string(body), -1)
-	latest := strings.ReplaceAll(releases[0], "/releases/tag/", "")
-	latest = strings.ReplaceAll(latest, "\"", "")
-	return latest, nil
+	log.Infof("Total manifest files: %d", len(downloadedManifests))
+	return downloadedManifests, nil
 }
 
 // IsAdapterValid checks if the component mentioned by the user is a valid component
@@ -328,34 +446,31 @@ func DownloadDockerComposeFile(ctx *config.Context, force bool) error {
 	if _, err := os.Stat(DockerComposeFile); os.IsNotExist(err) || force {
 		fileURL := ""
 
-		if ctx.Channel == "edge" {
+		switch ctx.Channel {
+		case "edge":
 			fileURL = "https://raw.githubusercontent.com/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/master/install/docker/docker-compose.yaml"
-		} else if ctx.Channel == "stable" {
-			if ctx.Version == "latest" {
-				ReleaseTag, err = GetLatestStableReleaseTag()
+		case "stable":
+			// An empty version means latest, as in Context.ValidateVersion.
+			if ctx.Version == "" || ctx.Version == "latest" {
+				versions, err := meshkitutils.GetLatestReleaseTagsSorted(constants.GetMesheryGitHubOrg(), constants.GetMesheryGitHubRepo())
 				if err != nil {
 					return errors.Wrapf(err, "failed to fetch latest stable release tag")
 				}
-			} else { // else we get version tag from the config file
-				mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
-				if err != nil {
-					return errors.Wrap(err, "error processing meshconfig")
+				if len(versions) == 0 {
+					return fmt.Errorf("no versions found")
 				}
-
-				currCtx, err := mctlCfg.GetCurrentContext()
-				if err != nil {
-					return err
-				}
-				ReleaseTag = currCtx.GetVersion()
+				ReleaseTag = versions[len(versions)-1]
+			} else { // else we use the version pinned in the given context
+				ReleaseTag = ctx.GetVersion()
 			}
 
 			fileURL = "https://raw.githubusercontent.com/" + constants.GetMesheryGitHubOrg() + "/" + constants.GetMesheryGitHubRepo() + "/" + ReleaseTag + "/install/docker/docker-compose.yaml"
-		} else {
+		default:
 			return errors.Errorf("unknown channel %s", ctx.Channel)
 		}
 
 		if err := meshkitutils.DownloadFile(DockerComposeFile, fileURL); err != nil {
-			return errors.Wrapf(err, SystemError(fmt.Sprintf("failed to download %s file from %s", DockerComposeFile, fileURL)))
+			return errors.Wrapf(err, "failed to download %s file from %s", DockerComposeFile, fileURL)
 		}
 	}
 	return nil
@@ -404,8 +519,8 @@ func ApplyManifestFiles(manifestArr []Manifest, requestedAdapters []string, clie
 		}
 
 		return append(envVarI, map[string]interface{}{
-			"name":  "MESHERY_SERVER_CALLBACK_URL",
-			"value": viper.GetString("MESHERY_SERVER_CALLBACK_URL"),
+			"name":  constants.CallbackURLENV,
+			"value": viper.GetString(constants.CallbackURLENV),
 		}), nil
 	}, "spec", "template", "spec", "containers", "0", "env")
 	if err != nil {
@@ -427,7 +542,7 @@ func ApplyManifestFiles(manifestArr []Manifest, requestedAdapters []string, clie
 	// loop through the required components as specified in the config.yaml file and apply/update/delete each
 	for _, component := range requestedAdapters {
 		// for each component, there is a meshery-componentName-deployment.yaml and meshery-componentName-service.yaml
-		// manifest file. See- https://github.com/layer5io/meshery/tree/master/install/deployment_yamls/k8s
+		// manifest file. See- https://github.com/meshery/meshery/tree/master/install/deployment_yamls/k8s
 		componentFile := filepath.Join(manifestFiles, component)
 		componentDeployment := componentFile + "-deployment.yaml"
 		componentService := componentFile + "-service.yaml"
@@ -532,9 +647,19 @@ func ChangeManifestVersion(channel, version, filePath string) error {
 		version = "latest"
 	}
 
+	if len(compose.Spec.Template.Spec.Containers) == 0 {
+		return fmt.Errorf("deployment spec in %s contains no containers", filePath)
+	}
+
 	image := compose.Spec.Template.Spec.Containers[0].Image
-	spliter := strings.Split(image, ":")
-	compose.Spec.Template.Spec.Containers[0].Image = fmt.Sprintf("%s:%s-%s", spliter[0], channel, version)
+	repo, _ := splitImage(image)
+	if repo == "" {
+		return fmt.Errorf("invalid image %q in %s: repository is empty", image, filePath)
+	}
+	if channel == "" || version == "" {
+		return fmt.Errorf("invalid channel %q or version %q for %s", channel, version, filePath)
+	}
+	compose.Spec.Template.Spec.Containers[0].Image = fmt.Sprintf("%s:%s-%s", repo, channel, version)
 
 	log.Debug(image, " changed to ", compose.Spec.Template.Spec.Containers[0].Image)
 
@@ -559,22 +684,22 @@ func ChangeManifestVersion(channel, version, filePath string) error {
 
 // CreateManifestsFolder creates a new folder (.meshery/manifests)
 func CreateManifestsFolder() error {
-	log.Debug("deleting " + ManifestsFolder + " folder...")
+	log.Debug("Deleting " + filepath.Join(MesheryFolder, ManifestsFolder) + " folder...")
 	// delete manifests folder if it already exists
-	if err := os.RemoveAll(ManifestsFolder); err != nil {
+	if err := os.RemoveAll(filepath.Join(MesheryFolder, ManifestsFolder)); err != nil {
 		return err
 	}
-	log.Debug("creating " + ManifestsFolder + "folder...")
+	log.Debug("Creating " + ManifestsFolder + " folder...")
 	// create a manifests folder under ~/.meshery to store the manifest files
 	if err := os.MkdirAll(filepath.Join(MesheryFolder, ManifestsFolder), os.ModePerm); err != nil {
-		return errors.Wrapf(err, SystemError(fmt.Sprintf("failed to make %s directory", ManifestsFolder)))
+		return errors.Wrapf(err, "failed to make %s directory", ManifestsFolder)
 	}
-	log.Debug("created manifests folder...")
+	log.Debug("Created manifests folder.")
 
 	return nil
 }
 
-// GetPods lists all the available pods in the MesheryNamespace
+// GetPodList lists all the available pods in the MesheryNamespace
 func GetPodList(client *meshkitkube.Client, namespace string) (*v1core.PodList, error) {
 	// Create a pod interface for the given namespace
 	podInterface := client.KubeClient.CoreV1().Pods(namespace)
@@ -583,33 +708,59 @@ func GetPodList(client *meshkitkube.Client, namespace string) (*v1core.PodList, 
 	podList, err := podInterface.List(context.TODO(), metav1.ListOptions{})
 
 	if err != nil {
-		return nil, err
+		return nil, ErrListMesheryPods(err)
 	}
 	return podList, nil
 }
 
-// GetRequiredPods checks if the pods specified by the user is valid returns a list of the required pods
-func GetRequiredPods(specifiedPods []string, availablePods []v1core.Pod) ([]string, error) {
-	var requiredPods []string
-	var availablePodsName []string
-	for _, pod := range availablePods {
-		availablePodsName = append(availablePodsName, pod.GetName())
-	}
+// GetRequiredPods checks whether the pods specified by the user are valid and returns a map of the required pods.
+func GetRequiredPods(specifiedPods []string, availablePods []v1core.Pod) (map[string]string, error) {
+	requiredPodsMap := make(map[string]string)
 	for _, sp := range specifiedPods {
-		if index := StringContainedInSlice(sp, availablePodsName); index != -1 {
-			requiredPods = append(requiredPods, availablePodsName[index])
-		} else {
-			return nil, fmt.Errorf("pod \"%s\" specified, does not exist in the 'meshery' namespace. Please  Run `mesheryctl system status` to view the available pods", sp)
+		var exact, clean, partial []string
+		for _, pod := range availablePods {
+			name := pod.GetName()
+			if name == sp {
+				exact = append(exact, name)
+			} else if GetCleanPodName(name) == sp {
+				clean = append(clean, name)
+			} else if strings.Contains(name, sp) {
+				partial = append(partial, name)
+			}
+		}
+		matches := partial
+		if len(clean) > 0 {
+			matches = clean
+		}
+		if len(exact) > 0 {
+			matches = exact
+		}
+		switch len(matches) {
+		case 0:
+			return nil, fmt.Errorf("pod %q specified, does not exist in the 'meshery' namespace. Please run `mesheryctl system status` to view the available pods", sp)
+		case 1:
+			requiredPodsMap[matches[0]] = matches[0]
+		default:
+			return nil, fmt.Errorf("pod %q is ambiguous; matches: %s", sp, strings.Join(matches, ", "))
 		}
 	}
-	return requiredPods, nil
+
+	return requiredPodsMap, nil
 }
 
 // GetCleanPodName cleans the pod names in the MesheryNamespace to make it more readable
 func GetCleanPodName(name string) string {
 	// The pod names are of the form meshery-<component name>-dasd67qwe-jka244asd where the last characters are generated by kubernetes
 	// Only the first two splits contain useful information
-	split := strings.Split(name, "-")[:2]
+	segments := strings.Split(name, "-")
+
+	// Pod names created outside the usual Deployment/StatefulSet convention (e.g. a
+	// bare Pod, or a Job pod) may not have two hyphen-separated segments. Fall back to
+	// returning the name unchanged instead of panicking with a slice-bounds error.
+	if len(segments) < 2 {
+		return name
+	}
+	split := segments[:2]
 
 	// Checks if the string in the split contains any useful info
 	var IsRequired = regexp.MustCompile(`^[a-zA-Z]+$`).MatchString
@@ -627,7 +778,11 @@ func Startdockerdaemon(subcommand string) error {
 	if SilentFlag {
 		userResponse = true
 	} else {
-		userResponse = AskForConfirmation("Start Docker now")
+		var promptErr error
+		userResponse, promptErr = AskForConfirmation("Start Docker now")
+		if promptErr != nil {
+			return promptErr
+		}
 	}
 	if !userResponse {
 		return errors.Errorf("Please start Docker, then run the command `mesheryctl system %s`", subcommand)
@@ -640,14 +795,12 @@ func Startdockerdaemon(subcommand string) error {
 			return errors.Wrapf(err, "please start Docker then run the command `mesheryctl system %s`", subcommand)
 		}
 	} else {
-		// Assuming we are on macOS, try to start Docker from default path
-		cmd := exec.Command("/Applications/Docker.app/Contents/MacOS/Docker")
-		err := cmd.Start()
-		if err != nil {
+		// Assuming we are on macOS, try to start Docker
+		if err := exec.Command("open", "-a", "Docker").Run(); err != nil {
 			return errors.Wrapf(err, "please start Docker then run the command `mesheryctl system %s`", subcommand)
 		}
 		// wait for few seconds for docker to start
-		err = exec.Command("sleep", "30").Run()
+		err := exec.Command("sleep", "30").Run()
 		if err != nil {
 			return errors.Wrapf(err, "please start Docker then run the command `mesheryctl system %s`", subcommand)
 		}
@@ -672,9 +825,13 @@ func InstallprereqDocker() error {
 	dockerComposeBinaryURL := dockerComposeBinaryURL
 	//checks for the latest docker-compose
 	resp, err := http.Get(dockerComposeWebURL)
+	if resp != nil {
+		defer SafeClose(resp.Body)
+	}
 	if err != nil {
 		dockerComposeBinaryURL = dockerComposeBinaryURL + defaultDockerComposeVersion
 	} else {
+		defer SafeClose(resp.Body)
 		var dat map[string]interface{}
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
@@ -697,7 +854,7 @@ func InstallprereqDocker() error {
 	return nil
 }
 
-// Sets the path to user's kubeconfig file into global variables
+// SetKubeConfig sets the path to user's kubeconfig file into global variables
 func SetKubeConfig() {
 	// Define the path where the kubeconfig.yaml will be written to
 	usr, err := user.Current()
@@ -708,6 +865,12 @@ func SetKubeConfig() {
 		ConfigPath = filepath.Join(usr.HomeDir, ".meshery", KubeConfigYaml)
 		KubeConfig = filepath.Join(usr.HomeDir, ".kube", "config")
 	}
+
+	// KUBECONFIG takes precedence, as in kubectl. When it lists several files,
+	// the first one that exists is used.
+	if os.Getenv(clientcmd.RecommendedConfigPathEnvVar) != "" {
+		KubeConfig = clientcmd.NewDefaultPathOptions().GetDefaultFilename()
+	}
 }
 
 func ForceCleanupCluster() error {
@@ -716,9 +879,23 @@ func ForceCleanupCluster() error {
 		return errors.Wrap(err, "failed to create new client")
 	}
 
-	// deletePolicy to delete related resources
-	deletePolicy := metav1.DeletePropagationForeground
+	return cleanupCluster(client.KubeClient)
+}
 
+// ForceCleanupClusterWithClient deletes the Meshery resources visible through
+// an already-resolved client, so callers that resolved their configuration
+// once (for example, `system uninstall`) do not re-read the kubeconfig and
+// risk cleaning up a different cluster than the teardown began on. Callers
+// without a resolved client keep using ForceCleanupCluster.
+func ForceCleanupClusterWithClient(kube kubernetes.Interface) error {
+	return cleanupCluster(kube)
+}
+
+// cleanupCluster deletes the Meshery resources visible through kube. A list or
+// deletion failure does not abort the cleanup: every resource kind is attempted
+// and all genuine failures are aggregated, while resources that are already
+// gone (NotFound) count as deleted so cleanup can be repeated.
+func cleanupCluster(kube kubernetes.Interface) error {
 	// Deleting resources via kube-client
 	// Deployments
 	// Services
@@ -731,153 +908,152 @@ func ForceCleanupCluster() error {
 	// Roles
 	// RoleBindings
 
-	deploymentInterface := client.KubeClient.AppsV1().Deployments(MesheryNamespace)
-	deploymentList, err := deploymentInterface.List(context.TODO(), metav1.ListOptions{})
-	if err != nil {
-		return err
-	}
+	var cleanupErrs []error
 
-	for _, deployment := range deploymentList.Items {
-		if err := deploymentInterface.Delete(context.TODO(), deployment.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
-		}
-	}
+	deploymentInterface := kube.AppsV1().Deployments(MesheryNamespace)
+	cleanupErrs = append(cleanupErrs, deleteDeployments(context.TODO(), deploymentInterface))
 
-	serviceInterface := client.KubeClient.CoreV1().Services(MesheryNamespace)
+	serviceInterface := kube.CoreV1().Services(MesheryNamespace)
 	serviceList, err := serviceInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, service := range serviceList.Items {
-		if err := serviceInterface.Delete(context.TODO(), service.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list services"))
+	} else {
+		for i := range serviceList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "service", serviceList.Items[i].GetName(), serviceInterface.Delete))
 		}
 	}
 
-	statefulSetInterface := client.KubeClient.AppsV1().StatefulSets(MesheryNamespace)
+	statefulSetInterface := kube.AppsV1().StatefulSets(MesheryNamespace)
 	statefulSetList, err := statefulSetInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, statefulSet := range statefulSetList.Items {
-		if err := statefulSetInterface.Delete(context.TODO(), statefulSet.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list statefulsets"))
+	} else {
+		for i := range statefulSetList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "statefulset", statefulSetList.Items[i].GetName(), statefulSetInterface.Delete))
 		}
 	}
 
-	clusterRoleBindingInterface := client.KubeClient.RbacV1().ClusterRoleBindings()
+	// clusterrolebindings aren't namespaced, so only the Meshery ones are deleted
+	clusterRoleBindingInterface := kube.RbacV1().ClusterRoleBindings()
 	clusterRoleBindingList, err := clusterRoleBindingInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, clusterRoleBinding := range clusterRoleBindingList.Items {
-		// clusterrolebindings aren't namespaced so gotta
-		// check if "meshery" is present in the name or not
-		if strings.Contains(string(clusterRoleBinding.GetName()), "meshery") {
-			if err := clusterRoleBindingInterface.Delete(context.TODO(), clusterRoleBinding.GetName(), metav1.DeleteOptions{
-				PropagationPolicy: &deletePolicy,
-			}); err != nil {
-				log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list clusterrolebindings"))
+	} else {
+		for i := range clusterRoleBindingList.Items {
+			name := clusterRoleBindingList.Items[i].GetName()
+			if !strings.Contains(name, "meshery") {
+				continue
 			}
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "clusterrolebinding", name, clusterRoleBindingInterface.Delete))
 		}
 	}
 
-	clusterRoleInterface := client.KubeClient.RbacV1().ClusterRoles()
+	// clusterroles aren't namespaced, so only the Meshery ones are deleted
+	clusterRoleInterface := kube.RbacV1().ClusterRoles()
 	clusterRoleList, err := clusterRoleInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, clusterRole := range clusterRoleList.Items {
-		// clusterroles aren't namespaced so gotta
-		// check if "meshery" is present in the name or not
-		if strings.Contains(string(clusterRole.GetName()), "meshery") {
-			if err := clusterRoleInterface.Delete(context.TODO(), clusterRole.GetName(), metav1.DeleteOptions{
-				PropagationPolicy: &deletePolicy,
-			}); err != nil {
-				log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list clusterroles"))
+	} else {
+		for i := range clusterRoleList.Items {
+			name := clusterRoleList.Items[i].GetName()
+			if !strings.Contains(name, "meshery") {
+				continue
 			}
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "clusterrole", name, clusterRoleInterface.Delete))
 		}
 	}
 
-	serviceAccountInterface := client.KubeClient.CoreV1().ServiceAccounts(MesheryNamespace)
+	serviceAccountInterface := kube.CoreV1().ServiceAccounts(MesheryNamespace)
 	serviceAccountList, err := serviceAccountInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, serviceAccount := range serviceAccountList.Items {
-		if err := serviceAccountInterface.Delete(context.TODO(), serviceAccount.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list serviceaccounts"))
+	} else {
+		for i := range serviceAccountList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "serviceaccount", serviceAccountList.Items[i].GetName(), serviceAccountInterface.Delete))
 		}
 	}
 
-	secretsInterface := client.KubeClient.CoreV1().Secrets(MesheryNamespace)
+	secretsInterface := kube.CoreV1().Secrets(MesheryNamespace)
 	secretsList, err := secretsInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, secrets := range secretsList.Items {
-		if err := secretsInterface.Delete(context.TODO(), secrets.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list secrets"))
+	} else {
+		for i := range secretsList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "secret", secretsList.Items[i].GetName(), secretsInterface.Delete))
 		}
 	}
 
-	configMapsInterface := client.KubeClient.CoreV1().ConfigMaps(MesheryNamespace)
+	configMapsInterface := kube.CoreV1().ConfigMaps(MesheryNamespace)
 	configMapsList, err := configMapsInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, configMap := range configMapsList.Items {
-		if err := configMapsInterface.Delete(context.TODO(), configMap.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list configmaps"))
+	} else {
+		for i := range configMapsList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "configmap", configMapsList.Items[i].GetName(), configMapsInterface.Delete))
 		}
 	}
 
-	rolesInterface := client.KubeClient.RbacV1().Roles(MesheryNamespace)
+	rolesInterface := kube.RbacV1().Roles(MesheryNamespace)
 	rolesList, err := rolesInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, role := range rolesList.Items {
-		if err := rolesInterface.Delete(context.TODO(), role.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list roles"))
+	} else {
+		for i := range rolesList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "role", rolesList.Items[i].GetName(), rolesInterface.Delete))
 		}
 	}
 
-	roleBindingsInterface := client.KubeClient.RbacV1().RoleBindings(MesheryNamespace)
+	roleBindingsInterface := kube.RbacV1().RoleBindings(MesheryNamespace)
 	roleBindingsList, err := roleBindingsInterface.List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
-		return err
-	}
-
-	for _, roleBinding := range roleBindingsList.Items {
-		if err := roleBindingsInterface.Delete(context.TODO(), roleBinding.GetName(), metav1.DeleteOptions{
-			PropagationPolicy: &deletePolicy,
-		}); err != nil {
-			log.Debug(err)
+		cleanupErrs = append(cleanupErrs, errors.Wrap(err, "cannot list rolebindings"))
+	} else {
+		for i := range roleBindingsList.Items {
+			cleanupErrs = append(cleanupErrs, deleteResource(context.TODO(), "rolebinding", roleBindingsList.Items[i].GetName(), roleBindingsInterface.Delete))
 		}
 	}
 
-	return nil
+	return utilerrors.NewAggregate(cleanupErrs)
+}
+
+// deleteDeployments deletes every deployment visible through deployments,
+// ignoring ones that are already gone and aggregating genuine deletion
+// failures (Forbidden, Unauthorized, API errors) per deployment.
+func deleteDeployments(ctx context.Context, deployments typedappsv1.DeploymentInterface) error {
+	deploymentList, err := deployments.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return errors.Wrap(err, "cannot list deployments")
+	}
+
+	var errs []error
+	for i := range deploymentList.Items {
+		errs = append(errs, deleteResource(ctx, "deployment", deploymentList.Items[i].GetName(), deployments.Delete))
+	}
+
+	return utilerrors.NewAggregate(errs)
+}
+
+// deleteResource deletes a single resource. A resource that is already gone is
+// not a failure; every other deletion failure is returned so the caller can
+// collect it and keep cleaning up the rest.
+func deleteResource(ctx context.Context, kind, name string, deleteFn func(context.Context, string, metav1.DeleteOptions) error) error {
+	deletePolicy := metav1.DeletePropagationForeground
+
+	err := deleteFn(ctx, name, metav1.DeleteOptions{PropagationPolicy: &deletePolicy})
+	if err == nil || apierrors.IsNotFound(err) {
+		return nil
+	}
+
+	return errors.Wrapf(err, "cannot delete %s %s", kind, name)
+}
+
+// GetMesheryEndpoint discovers the Meshery service endpoint from Kubernetes.
+// This function centralizes the service discovery logic used across multiple commands.
+func GetMesheryEndpoint(ctx context.Context, client *meshkitkube.Client) (*meshkitutils.Endpoint, error) {
+	var opts meshkitkube.ServiceOptions
+	opts.Name = "meshery"
+	opts.Namespace = MesheryNamespace
+	opts.APIServerURL = client.RestConfig.Host
+	Log.Debugf("Discovering Meshery service endpoint from Kubernetes...\nOptions: %v", opts)
+	return meshkitkube.GetServiceEndpoint(ctx, client.KubeClient, &opts)
 }

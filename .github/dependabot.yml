@@ -8,6 +8,7 @@ updates:
   labels:
   - pr/dependencies
   - kind/chore
+  - language/go
   ignore:
   - dependency-name: k8s.io/api
     versions:
@@ -26,8 +27,6 @@ updates:
   schedule:
     interval: monthly
   open-pull-requests-limit: 5
-  reviewers:
-  - Abhishek-kumar09
   labels:
   - kind/chore
   - pr/dependencies
@@ -53,8 +52,25 @@ updates:
   schedule:
     interval: monthly
   open-pull-requests-limit: 5
-  reviewers:
-  - MarioArriaga92
   labels:
   - kind/chore
   - pr/dependencies
+- package-ecosystem: github-actions
+  directory: "/"
+  schedule:
+    interval: monthly
+  open-pull-requests-limit: 5
+  labels:
+  - kind/chore
+  - pr/dependencies
+  ignore:
+  # Pinned by the generated pull-request-reviewer.lock.yml; bump via `gh aw compile`.
+  - dependency-name: "github/gh-aw-actions"
+  - dependency-name: "github/gh-aw-actions/*"
+  groups:
+    github-actions:
+      patterns:
+      - "*"
+      update-types:
+      - "minor"
+      - "patch"

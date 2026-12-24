@@ -1,9 +1,7 @@
 package selector
 
 import (
-	"fmt"
-
-	"github.com/layer5io/meshkit/models/meshmodel"
+	meshmodel "github.com/meshery/meshkit/models/meshmodel/registry"
 )
 
 const (
@@ -12,36 +10,12 @@ const (
 	K8sResource  = "pattern.meshery.io/k8s"
 )
 
-type Helpers interface {
-	GetServiceMesh() (name string, version string)
-	GetAPIVersionForKind(kind string) string
-}
-
 type Selector struct {
 	registry *meshmodel.RegistryManager
-	helpers  Helpers
 }
 
-func New(reg *meshmodel.RegistryManager, helpers Helpers) *Selector {
+func New(reg *meshmodel.RegistryManager) *Selector {
 	return &Selector{
 		registry: reg,
-		helpers:  helpers,
 	}
-}
-func generateWorkloadKey(name string) string {
-	return fmt.Sprintf(
-		"/meshery/registry/definition/%s/%s/%s",
-		"core.oam.dev/v1alpha1",
-		"WorkloadDefinition",
-		name,
-	)
-}
-
-func generateTraitKey(name string) string {
-	return fmt.Sprintf(
-		"/meshery/registry/definition/%s/%s/%s",
-		"core.oam.dev/v1alpha1",
-		"TraitDefinition",
-		name,
-	)
 }

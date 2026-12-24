@@ -2,7 +2,7 @@ syntax="proto3";
 
 package meshes;
 
-option go_package = "github.com/layer5io/meshery/server/meshes;meshes";
+option go_package = "github.com/meshery/meshery/server/meshes;meshes";
 
 service MeshService {
     rpc MeshName(MeshNameRequest) returns (MeshNameResponse) {}
@@ -11,7 +11,7 @@ service MeshService {
     rpc SupportedOperations(SupportedOperationsRequest) returns (SupportedOperationsResponse) {}
     rpc StreamEvents(EventsRequest) returns (stream EventsResponse) {}
 
-    rpc ProcessOAM(ProcessOAMRequest) returns (ProcessOAMResponse) {}
+    rpc Provision(ProvisionRequest) returns (ProvisionResponse) {}
 
     rpc ComponentInfo(ComponentInfoRequest) returns(ComponentInfoResponse) {}
 }
@@ -32,6 +32,7 @@ message ApplyRuleRequest {
     bool delete_op = 5;
     string operation_id = 6;
     repeated string kube_configs=7;
+    string version = 8;
 }
 
 message ApplyRuleResponse {
@@ -80,16 +81,15 @@ message EventsResponse {
     string component_name = 9;
 }
 
-message ProcessOAMRequest {
+message ProvisionRequest {
     string username = 1;
     bool delete_op = 2;
     
-    repeated string oam_comps = 3;
-    string oam_config = 4;
-    repeated string kube_configs=7;
+    repeated string declarations = 3;
+    repeated string kube_configs=4;
 }
 
-message ProcessOAMResponse {
+message ProvisionResponse {
     string message = 1;
 }
 

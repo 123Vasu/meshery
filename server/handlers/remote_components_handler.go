@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/layer5io/meshery/server/models"
+	"github.com/meshery/meshery/server/models"
 )
 
 // ServeReactComponentFromPackage serves static assets from the package

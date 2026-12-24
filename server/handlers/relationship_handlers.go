@@ -2,186 +2,148 @@ package handlers
 
 import (
 	"encoding/json"
-	"fmt"
-	"io/fs"
 	"net/http"
-	"os"
-	"path"
-	"path/filepath"
-	"strconv"
 
 	"github.com/gorilla/mux"
-	"github.com/layer5io/meshkit/models/meshmodel"
-	"github.com/layer5io/meshkit/models/meshmodel/core/types"
-	"github.com/layer5io/meshkit/models/meshmodel/core/v1alpha1"
+	"github.com/meshery/meshery/server/helpers"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshkit/models/meshmodel/entity"
+	"github.com/meshery/meshkit/models/meshmodel/registry"
+	regv1alpha3 "github.com/meshery/meshkit/models/meshmodel/registry/v1alpha3"
+	"github.com/meshery/schemas/models/v1alpha3/relationship"
 )
 
-// swagger:route GET /api/meshmodel/model/{model}/relationship/{name} GetMeshmodelRelationshipByName idGetMeshmodelRelationshipByName
-// Handle GET request for getting meshmodel relationships of a specific model by name.
-// Example: /api/meshmodel/model/kubernetes/relationship/Edge
-// Relationships can be further filtered through query parameter
-// ?version={version}
-// ?order={field} orders on the passed field
-// ?sort={[asc/desc]} Default behavior is asc
-// ?search={[true/false]} If search is true then a greedy search is performed
-// ?page={page-number} Default page number is 1
-// ?pagesize={pagesize} Default pagesize is 25. To return all results: pagesize=all
-// responses:
-// 200: []RelationshipDefinition
 func (h *Handler) GetMeshmodelRelationshipByName(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Add("Content-Type", "application/json")
 	enc := json.NewEncoder(rw)
+	page, offset, limit, search, order, sort, _ := getPaginationParams(r)
 	typ := mux.Vars(r)["model"]
 	name := mux.Vars(r)["name"]
 	var greedy bool
-	if r.URL.Query().Get("search") == "true" {
+	if search == queryParamTrue {
 		greedy = true
 	}
-	limitstr := r.URL.Query().Get("pagesize")
-	var limit int
-	if limitstr != "all" {
-		limit, _ = strconv.Atoi(limitstr)
-		if limit == 0 { //If limit is unspecified then it defaults to 25
-			limit = DefaultPageSizeForMeshModelComponents
-		}
-	}
-	pagestr := r.URL.Query().Get("page")
-	page, _ := strconv.Atoi(pagestr)
-	if page == 0 {
-		page = 1
-	}
-	offset := (page - 1) * limit
-	res := h.registryManager.GetEntities(&v1alpha1.RelationshipFilter{
+
+	order, sort = sanitizeRegistryOrder(order, sort, relationshipOrderColumns)
+	entities, count, _, err := h.registryManager.GetEntities(&regv1alpha3.RelationshipFilter{
+		Version:   r.URL.Query().Get("version"),
 		Kind:      name,
 		ModelName: typ,
 		Greedy:    greedy,
 		Limit:     limit,
 		Offset:    offset,
-		OrderOn:   r.URL.Query().Get("order"),
-		Sort:      r.URL.Query().Get("sort"),
+		OrderOn:   order,
+		Sort:      sort,
 	})
-	var rels []v1alpha1.RelationshipDefinition
-	for _, r := range res {
-		rel, ok := r.(v1alpha1.RelationshipDefinition)
-		if ok {
-			rels = append(rels, rel)
-		}
+	if err != nil {
+		wrappedErr := ErrGetMeshModels(err)
+		h.log.Error(wrappedErr)
+		writeMeshkitError(rw, wrappedErr, http.StatusInternalServerError)
+		return
 	}
-	if err := enc.Encode(rels); err != nil {
-		h.log.Error(ErrWorkloadDefinition(err)) //TODO: Add appropriate meshkit error
-		http.Error(rw, ErrWorkloadDefinition(err).Error(), http.StatusInternalServerError)
+
+	var pgSize int64
+	if limit == 0 {
+		pgSize = count
+	} else {
+		pgSize = int64(limit)
+	}
+
+	response := models.MeshmodelRelationshipsAPIResponse{
+		Page:          page,
+		PageSize:      int(pgSize),
+		TotalCount:    count,
+		Relationships: entities,
+	}
+
+	if err := enc.Encode(response); err != nil {
+		if isClientDisconnect(err) {
+			h.log.Debug(ErrEncodeResponse(err))
+		} else {
+			h.log.Error(ErrEncodeResponse(err))
+		}
 	}
 }
 
-// swagger:route GET /api/meshmodel/model/{model}/relationship GetAllMeshmodelRelationships idGetAllMeshmodelRelationships
-// Handle GET request for getting meshmodel relationships of a specific model.
-// Example: /api/meshmodel/model/kubernetes/relationship
-// Relationships can be further filtered through query parameter
-// ?version={version}
-// ?order={field} orders on the passed field
-// ?sort={[asc/desc]} Default behavior is asc
-// ?page={page-number} Default page number is 1
-// ?pagesize={pagesize} Default pagesize is 25. To return all results: pagesize=all
-// responses:
-// 200: []RelationshipDefinition
 func (h *Handler) GetAllMeshmodelRelationships(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Add("Content-Type", "application/json")
 	enc := json.NewEncoder(rw)
+	page, offset, limit, _, order, sort, _ := getPaginationParams(r)
 	typ := mux.Vars(r)["model"]
-	limitstr := r.URL.Query().Get("pagesize")
-	var limit int
-	if limitstr != "all" {
-		limit, _ = strconv.Atoi(limitstr)
-		if limit == 0 { //If limit is unspecified then it defaults to 25
-			limit = DefaultPageSizeForMeshModelComponents
-		}
-	}
-	pagestr := r.URL.Query().Get("page")
-	page, _ := strconv.Atoi(pagestr)
-	if page == 0 {
-		page = 1
-	}
-	offset := (page - 1) * limit
-	res := h.registryManager.GetEntities(&v1alpha1.RelationshipFilter{
-		Version:   r.URL.Query().Get("version"),
-		ModelName: typ,
-		Limit:     limit,
-		Offset:    offset,
-		OrderOn:   r.URL.Query().Get("order"),
-		Sort:      r.URL.Query().Get("sort"),
+
+	order, sort = sanitizeRegistryOrder(order, sort, relationshipOrderColumns)
+	entities, count, _, err := h.registryManager.GetEntities(&regv1alpha3.RelationshipFilter{
+		Id:               r.URL.Query().Get("id"),
+		Version:          r.URL.Query().Get("version"),
+		ModelName:        typ,
+		Limit:            limit,
+		Offset:           offset,
+		OrderOn:          order,
+		Sort:             sort,
+		Kind:             r.URL.Query().Get("kind"),
+		SubType:          r.URL.Query().Get("subType"),
+		RelationshipType: r.URL.Query().Get("type"),
 	})
-	var rels []v1alpha1.RelationshipDefinition
-	for _, r := range res {
-		rel, ok := r.(v1alpha1.RelationshipDefinition)
-		if ok {
-			rels = append(rels, rel)
-		}
+	if err != nil {
+		wrappedErr := ErrGetMeshModels(err)
+		h.log.Error(wrappedErr)
+		writeMeshkitError(rw, wrappedErr, http.StatusInternalServerError)
+		return
 	}
-	if err := enc.Encode(rels); err != nil {
-		h.log.Error(ErrWorkloadDefinition(err)) //TODO: Add appropriate meshkit error
-		http.Error(rw, ErrWorkloadDefinition(err).Error(), http.StatusInternalServerError)
+
+	var pgSize int64
+	if limit == 0 {
+		pgSize = count
+	} else {
+		pgSize = int64(limit)
+	}
+
+	response := models.MeshmodelRelationshipsAPIResponse{
+		Page:          page,
+		PageSize:      int(pgSize),
+		TotalCount:    count,
+		Relationships: entities,
+	}
+
+	if err := enc.Encode(response); err != nil {
+		if isClientDisconnect(err) {
+			h.log.Debug(ErrEncodeResponse(err))
+		} else {
+			h.log.Error(ErrEncodeResponse(err))
+		}
 	}
 }
 
 func (h *Handler) RegisterMeshmodelRelationships(rw http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(r.Body)
-	var cc meshmodel.MeshModelRegistrantData
+	var cc registry.MeshModelRegistrantData
 	err := dec.Decode(&cc)
 	if err != nil {
-		http.Error(rw, err.Error(), http.StatusBadRequest)
+		writeMeshkitError(rw, ErrRequestBody(err), http.StatusBadRequest)
 		return
 	}
 	switch cc.EntityType {
-	case types.RelationshipDefinition:
-		var r v1alpha1.RelationshipDefinition
+	case entity.RelationshipDefinition:
+		var isModelError bool
+		var isRegistranError bool
+		var r relationship.RelationshipDefinition
 		err = json.Unmarshal(cc.Entity, &r)
 		if err != nil {
-			http.Error(rw, err.Error(), http.StatusBadRequest)
+			writeMeshkitError(rw, ErrRequestBody(err), http.StatusBadRequest)
 			return
 		}
-		err = h.registryManager.RegisterEntity(cc.Host, r)
+		isRegistranError, isModelError, err = h.registryManager.RegisterEntity(cc.Connection, &r)
+		helpers.HandleError(registry.RegistrantHostToV1beta1(cc.Connection), &r, err, isModelError, isRegistranError)
 	}
+	err = helpers.WriteLogsToFiles()
 	if err != nil {
-		http.Error(rw, err.Error(), http.StatusBadRequest)
+		// WriteLogsToFiles is an internal flush of registry-attempt
+		// state — surface a 500 with MeshKit metadata so the JSON
+		// envelope carries a code and remediation, not just the raw
+		// stdlib message.
+		wrappedErr := ErrWriteRegistryLogs(err)
+		h.log.Error(wrappedErr)
+		writeMeshkitError(rw, wrappedErr, http.StatusInternalServerError)
 		return
 	}
-	go h.config.MeshModelSummaryChannel.Publish()
-}
-
-// while parsing, if an error is encountered, it will return the list of relationships that have already been parsed along with the error
-func parseStaticRelationships(sourceDirPath string) (rs []v1alpha1.RelationshipDefinition, err error) {
-	err = filepath.Walk(sourceDirPath, func(path string, info fs.FileInfo, err error) error {
-		if info == nil {
-			return fmt.Errorf("invalid/nil fileinfo while walking %s", path)
-		}
-		if !info.IsDir() {
-			var rel v1alpha1.RelationshipDefinition
-			byt, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			err = json.Unmarshal(byt, &rel)
-			if err != nil {
-				return err
-			}
-			rs = append(rs, rel)
-		}
-		return nil
-	})
-	return
-}
-
-func RegisterStaticMeshmodelRelationships(rm meshmodel.RegistryManager, sourceDirPath string) (err error) {
-	host := meshmodel.Host{Hostname: "meshery"}
-	rs, err := parseStaticRelationships(path.Clean(sourceDirPath))
-	if err != nil && len(rs) == 0 {
-		return
-	}
-	for _, r := range rs {
-		err = rm.RegisterEntity(host, r)
-		if err != nil {
-			return
-		}
-	}
-	return
 }

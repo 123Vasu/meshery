@@ -2,17 +2,19 @@ package resolver
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
-	"time"
 
-	operatorClient "github.com/layer5io/meshery-operator/pkg/client"
-	"github.com/layer5io/meshery/server/internal/graphql/model"
-	"github.com/layer5io/meshery/server/models"
-	"github.com/layer5io/meshkit/broker"
-	"github.com/layer5io/meshkit/utils"
-	meshsyncmodel "github.com/layer5io/meshsync/pkg/model"
+	"github.com/gofrs/uuid"
+	"github.com/meshery/meshery/server/handlers"
+	"github.com/meshery/meshery/server/internal/graphql/model"
+	mhelpers "github.com/meshery/meshery/server/machines/helpers"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshkit/models/meshmodel/registry"
+	"github.com/spf13/viper"
 )
 
 // Global singleton instance of k8s connection tracker to map Each K8sContext to a unique Broker URL
@@ -28,102 +30,56 @@ var (
 	}
 )
 
-func (r *Resolver) listenToMeshSyncEvents(ctx context.Context, provider models.Provider, k8scontextIDs []string) (<-chan *model.OperatorControllerStatusPerK8sContext, error) {
-	channel := make(chan *model.OperatorControllerStatusPerK8sContext)
-	if r.brokerChannel == nil {
-		r.brokerChannel = make(chan *broker.Message)
-	}
-
-	k8sctxs, ok := ctx.Value(models.AllKubeClusterKey).([]models.K8sContext)
-	if !ok || len(k8sctxs) == 0 {
-		return nil, ErrNilClient
-	}
-	var k8sContexts []models.K8sContext
-	if len(k8scontextIDs) == 1 && k8scontextIDs[0] == "all" {
-		k8sContexts = k8sctxs
-	} else if len(k8scontextIDs) != 0 {
-		var k8sContextIDsMap = make(map[string]bool)
-		for _, k8sContext := range k8scontextIDs {
-			k8sContextIDsMap[k8sContext] = true
-		}
-		for _, k8Context := range k8sctxs {
-			if k8sContextIDsMap[k8Context.ID] {
-				k8sContexts = append(k8sContexts, k8Context)
-			}
-		}
-	}
-	for _, k8sctx := range k8sContexts {
-		prevStatus := r.getMeshSyncStatus(k8sctx)
-		go func(k8sctx models.K8sContext, ch chan *model.OperatorControllerStatusPerK8sContext) {
-			r.Log.Info("Initializing MeshSync subscription")
-			if r.MeshSyncChannelPerK8sContext[k8sctx.ID] == nil {
-				r.MeshSyncChannelPerK8sContext[k8sctx.ID] = make(chan struct{})
-			}
-			go model.PersistClusterNames(ctx, r.Log, provider.GetGenericPersister(), r.MeshSyncChannelPerK8sContext[k8sctx.ID])
-			go model.ListernToEvents(r.Log, provider.GetGenericPersister(), r.brokerChannel, r.MeshSyncChannelPerK8sContext[k8sctx.ID], r.Broadcast)
-			for {
-				status := r.getMeshSyncStatus(k8sctx)
-				statusWithContext := model.OperatorControllerStatusPerK8sContext{
-					ContextID:                k8sctx.ID,
-					OperatorControllerStatus: &status,
-				}
-				ch <- &statusWithContext
-				if status != prevStatus {
-					prevStatus = status
-				}
-				time.Sleep(10 * time.Second)
-			}
-		}(k8sctx, channel)
-	}
-
-	return channel, nil
-}
-
-func (r *Resolver) getMeshSyncStatus(k8sctx models.K8sContext) model.OperatorControllerStatus {
-	var status model.OperatorControllerStatus
-	kubeclient, err := k8sctx.GenerateKubeHandler()
-	if err != nil {
-		r.Log.Error(ErrNilClient)
-		return model.OperatorControllerStatus{
-			Name:    "",
-			Version: "",
-			Status:  model.StatusDisabled,
-			Error:   &MeshSyncMesheryClientMissingError,
-		}
-	}
-
-	mesheryclient, err := operatorClient.New(&kubeclient.RestConfig)
-	if err != nil {
-		return model.OperatorControllerStatus{
-			Name:    "",
-			Version: "",
-			Status:  model.StatusDisabled,
-			Error:   &MeshSyncMesheryClientMissingError,
-		}
-	}
-
-	status, err = model.GetMeshSyncInfo(mesheryclient, kubeclient)
-
-	if err != nil {
-		return model.OperatorControllerStatus{
-			Name:    "",
-			Version: "",
-			Status:  model.StatusDisabled,
-			Error:   &MeshSyncSubscriptionError,
-		}
-	}
-
-	return status
-}
-
+// resyncCluster triggers cluster resynchronization or resets MeshSync/database state based on the requested actions.
+// It verifies that actions, providers, and cluster context information are non-nil before executing destructive or resync operations.
 func (r *Resolver) resyncCluster(ctx context.Context, provider models.Provider, actions *model.ReSyncActions, k8scontextID string) (model.Status, error) {
+	if actions == nil {
+		if r.Log != nil {
+			r.Log.Error(ErrInvalidRequest)
+		}
+		return model.StatusUnknown, ErrInvalidRequest
+	}
+
+	if provider == nil {
+		if r.Log != nil {
+			r.Log.Error(ErrInvalidRequest)
+		}
+		return model.StatusUnknown, ErrInvalidRequest
+	}
+
+	// Authorize destructive actions before anything else: no archive write,
+	// persister access, reset-lock acquisition, or cluster lookup may happen
+	// for a caller who may not perform them. Authentication alone is not
+	// enough - the hard reset drops every system table except events and
+	// re-seeds, and the flush deletes a cluster's recorded MeshSync
+	// resources - so both require an administrative role, exactly as the
+	// REST database reset does. The authenticated user is in the context
+	// (SessionInjectorMiddleware); a missing user fails closed. ReSync alone
+	// only triggers discovery and stays ungated.
 	if actions.ClearDb == "true" {
-		// copies the contents .meshery/config/mesherydb.sql to .meshery/config/.archive/mesherydb.sql
-		// then drops all the DB table and then migrate/create tables, missing foreign keys, constraints, columns and indexes.
+		var user *models.User
+		if ctx != nil {
+			user, _ = ctx.Value(models.UserCtxKey).(*models.User)
+		}
 		if actions.HardReset == "true" {
-			mesherydbPath := path.Join(utils.GetHome(), ".meshery/config")
-			err := os.Mkdir(path.Join(mesherydbPath, ".archive"), os.ModePerm)
-			if err != nil && os.IsNotExist(err) {
+			if !handlers.CanResetSystemDatabase(user, provider) {
+				return model.StatusUnknown, handlers.ErrResetForbidden()
+			}
+		} else if !handlers.CanFlushMeshSyncData(user, provider) {
+			return model.StatusUnknown, handlers.ErrFlushMeshSyncForbidden()
+		}
+	}
+
+	if actions.ClearDb == "true" {
+		// Copies mesherydb.sql from models.UserDataFolder() into its .archive/mesherydb.sql,
+		// then drops all DB tables (except events) and re-migrates system tables.
+		if actions.HardReset == "true" {
+			mesherydbPath := models.UserDataFolder()
+			archiveDir := path.Join(mesherydbPath, ".archive")
+			if err := os.MkdirAll(archiveDir, 0700); err != nil {
+				return "", err
+			}
+			if err := os.Chmod(archiveDir, 0700); err != nil {
 				return "", err
 			}
 
@@ -134,200 +90,271 @@ func (r *Resolver) resyncCluster(ctx context.Context, provider models.Provider, 
 			if err != nil {
 				return "", err
 			}
-			defer fin.Close()
 
-			fout, err := os.Create(dst)
+			fout, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 			if err != nil {
+				if closeErr := fin.Close(); closeErr != nil {
+					return "", errors.Join(err, closeErr)
+				}
 				return "", err
 			}
-			defer fout.Close()
+			if err := fout.Chmod(0600); err != nil {
+				if closeErr := errors.Join(fin.Close(), fout.Close()); closeErr != nil {
+					return "", errors.Join(err, closeErr)
+				}
+				return "", err
+			}
 
 			_, err = io.Copy(fout, fin)
 			if err != nil {
+				if closeErr := errors.Join(fin.Close(), fout.Close()); closeErr != nil {
+					return "", errors.Join(err, closeErr)
+				}
+				return "", err
+			}
+			if err := fin.Close(); err != nil {
+				if closeErr := fout.Close(); closeErr != nil {
+					return "", errors.Join(err, closeErr)
+				}
+				return "", err
+			}
+			if err := fout.Close(); err != nil {
 				return "", err
 			}
 
 			dbHandler := provider.GetGenericPersister()
 			if dbHandler == nil {
-				return "", ErrEmptyHandler
+				return "", model.ErrEmptyHandler
 			}
+
+			// Held for the whole workflow, including the seeding goroutine below,
+			// and shared with the REST reset path so the two cannot overlap.
+			// dbHandler's own lock is released when this function returns, which
+			// leaves the goroutine unprotected: a second reset could acquire it
+			// and drop tables mid-seed. seedingStarted makes sure every early
+			// return below still releases.
+			if !models.TryAcquireResetLock() {
+				return "", handlers.ErrResetInProgress()
+			}
+			seedingStarted := false
+			defer func() {
+				if !seedingStarted {
+					models.ReleaseResetLock()
+				}
+			}()
 
 			dbHandler.Lock()
 			defer dbHandler.Unlock()
 
-			r.Log.Info("Dropping Meshery Database")
-			err = dbHandler.Migrator().DropTable(
-				&meshsyncmodel.KeyValue{},
-				&meshsyncmodel.Object{},
-				&meshsyncmodel.ResourceSpec{},
-				&meshsyncmodel.ResourceStatus{},
-				&meshsyncmodel.ResourceObjectMeta{},
-				&models.PerformanceProfile{},
-				&models.MesheryResult{},
-				&models.MesheryPattern{},
-				&models.MesheryFilter{},
-				&models.PatternResource{},
-				&models.MesheryApplication{},
-				&models.UserPreference{},
-				&models.PerformanceTestConfig{},
-				&models.SmiResultWithID{},
-				models.K8sContext{},
-			)
-			if err != nil {
-				r.Log.Error(err)
+			var providers map[string]models.Provider
+			if r.Config != nil {
+				providers = r.Config.Providers
+			}
+			localProvider := models.LocalProviderForReset(providers, provider)
+
+			var krh *models.KeysRegistrationHelper
+			var rm *registry.RegistryManager
+			if err := localProvider.WithExtensionReset(func() error {
+				if r.Log != nil {
+					r.Log.Info("Dropping Meshery Database")
+				}
+				tables, err := dbHandler.Migrator().GetTables()
+				if err != nil {
+					if r.Log != nil {
+						r.Log.Error(ErrGormDatabase(err))
+					}
+					return err
+				}
+
+				for _, table := range tables {
+					if table == "events" {
+						continue
+					}
+					if err := dbHandler.Migrator().DropTable(table); err != nil {
+						if r.Log != nil {
+							r.Log.Error(ErrGormDatabase(err))
+						}
+						return err
+					}
+				}
+
+				if r.Log != nil {
+					r.Log.Info("Migrating Meshery Database")
+				}
+				// The events table is intentionally left in place above; re-migrating
+				// it here is idempotent. Share models.SystemDatabaseModels with boot
+				// and the database reset handler so the hard reset can never
+				// re-create only a stale subset of tables.
+				err = models.AutoMigrateSystemTables(dbHandler)
+				if err != nil {
+					if r.Log != nil {
+						r.Log.Error(err)
+					}
+					return err
+				}
+
+				krh, err = models.NewKeysRegistrationHelper(dbHandler, r.Log)
+				if err != nil {
+					return err
+				}
+
+				rm, err = registry.NewRegistryManager(dbHandler)
+				if err != nil {
+					return err
+				}
+
+				if localProvider != nil {
+					if err := localProvider.SeedDefaultOrganization(); err != nil {
+						if r.Log != nil {
+							r.Log.Error(err)
+						}
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
 				return "", err
 			}
 
-			r.Log.Info("Migrating Meshery Database")
-			err = dbHandler.AutoMigrate(
-				&meshsyncmodel.KeyValue{},
-				&meshsyncmodel.Object{},
-				&meshsyncmodel.ResourceSpec{},
-				&meshsyncmodel.ResourceStatus{},
-				&meshsyncmodel.ResourceObjectMeta{},
-				&models.PerformanceProfile{},
-				&models.MesheryResult{},
-				&models.MesheryPattern{},
-				&models.MesheryFilter{},
-				&models.PatternResource{},
-				&models.MesheryApplication{},
-				&models.UserPreference{},
-				&models.PerformanceTestConfig{},
-				&models.SmiResultWithID{},
-				models.K8sContext{},
-			)
-			if err != nil {
-				r.Log.Error(err)
-				return "", err
+			seedingStarted = true
+			go func() {
+				defer models.ReleaseResetLock()
+				models.RunSeedStage(r.Log, "user keys", func() {
+					krh.SeedKeys(viper.GetString("KEYS_PATH"))
+				})
+				models.RunSeedStage(r.Log, "content", func() {
+					if localProvider != nil {
+						localProvider.SeedContent(r.Log)
+					}
+				})
+				models.RunSeedStage(r.Log, "models", func() {
+					models.SeedComponents(r.Log, r.Config, rm, dbHandler)
+				})
+			}()
+			if r.Log != nil {
+				r.Log.Info("Hard reset complete.")
 			}
-
-			r.Log.Info("Hard reset successfully completed")
 		} else { //Delete meshsync objects coming from a particular cluster
-			k8sctxs, ok := ctx.Value(models.AllKubeClusterKey).([]models.K8sContext)
+			k8sctxs, ok := ctx.Value(models.AllKubeClusterKey).([]*models.K8sContext)
 			if !ok || len(k8sctxs) == 0 {
-				r.Log.Error(ErrEmptyCurrentK8sContext)
+				if r.Log != nil {
+					r.Log.Error(ErrEmptyCurrentK8sContext)
+				}
 				return "", ErrEmptyCurrentK8sContext
 			}
-			var sid string
+			var sid, ctxName, ctxServer string
 			for _, k8ctx := range k8sctxs {
+				if k8ctx == nil {
+					continue
+				}
 				if k8ctx.ID == k8scontextID && k8ctx.KubernetesServerID != nil {
 					sid = k8ctx.KubernetesServerID.String()
+					ctxName = k8ctx.Name
+					ctxServer = k8ctx.Server
 					break
 				}
 			}
-			if provider.GetGenericPersister() == nil {
-				return "", ErrEmptyHandler
+			if sid == "" {
+				if r.Log != nil {
+					r.Log.Error(ErrEmptyCurrentK8sContext)
+				}
+				return "", ErrEmptyCurrentK8sContext
+			}
+			if provider == nil || provider.GetGenericPersister() == nil {
+				return "", models.ErrEmptyMeshSyncHandler()
 			}
 
-			err := provider.GetGenericPersister().Where("id IN (?)", provider.GetGenericPersister().Table("objects").Select("id").Where("cluster_id=?", sid)).Delete(&meshsyncmodel.KeyValue{}).Error
-			if err != nil {
-				return "", ErrEmptyHandler
-			}
-
-			err = provider.GetGenericPersister().Where("id IN (?)", provider.GetGenericPersister().Table("objects").Select("id").Where("cluster_id=?", sid)).Delete(&meshsyncmodel.ResourceSpec{}).Error
-			if err != nil {
-				return "", ErrEmptyHandler
-			}
-
-			err = provider.GetGenericPersister().Where("id IN (?)", provider.GetGenericPersister().Table("objects").Select("id").Where("cluster_id=?", sid)).Delete(&meshsyncmodel.ResourceStatus{}).Error
-			if err != nil {
-				return "", ErrEmptyHandler
-			}
-
-			err = provider.GetGenericPersister().Where("id IN (?)", provider.GetGenericPersister().Table("objects").Select("id").Where("cluster_id=?", sid)).Delete(&meshsyncmodel.ResourceObjectMeta{}).Error
-			if err != nil {
-				return "", ErrEmptyHandler
-			}
-
-			err = provider.GetGenericPersister().Where("cluster_id = ?", sid).Delete(&meshsyncmodel.Object{}).Error
-			if err != nil {
-				return "", ErrEmptyHandler
+			// Shared with models.FlushMeshSyncData so both cluster-delete paths remove
+			// the parent resources and all of their child rows using model-derived
+			// table names rather than duplicated, easily-stale raw SQL.
+			if err := models.FlushMeshSyncResourcesForCluster(provider.GetGenericPersister(), sid); err != nil {
+				flushErr := models.ErrFlushMeshSyncData(err, ctxName, ctxServer)
+				if r.Log != nil {
+					r.Log.Error(flushErr)
+				}
+				return "", flushErr
 			}
 		}
 	}
 
 	if actions.ReSync == "true" {
-		if r.BrokerConn.Info() != broker.NotConnected {
-			err := r.BrokerConn.Publish(model.RequestSubject, &broker.Message{
-				Request: &broker.RequestObject{
-					Entity: broker.ReSyncDiscoveryEntity,
-				},
-			})
-			if err != nil {
-				return "", ErrPublishBroker(err)
+		if actions.HardReset == "true" {
+			if r.Log != nil {
+				r.Log.Info("Skipping resync after hard reset due to missing Kubernetes context")
 			}
+			return model.StatusProcessing, nil
 		}
-	}
-	return model.StatusProcessing, nil
-}
+		handler, ok := ctx.Value(models.HandlerKey).(*handlers.Handler)
+		if !ok {
+			return "", ErrResyncCluster(
+				fmt.Errorf("resyncCluster: resync: not able to take handler from context"),
+			)
+		}
 
-func (r *Resolver) connectToBroker(ctx context.Context, provider models.Provider, ctxID string) error {
-	status, err := r.getOperatorStatus(ctx, provider, ctxID)
-	if err != nil {
-		return err
-	}
-	var currContext *models.K8sContext
-	var newContextFound bool
-	if ctxID == "" {
-		currContexts, ok := ctx.Value(models.KubeClustersKey).([]models.K8sContext)
-		if !ok || len(currContexts) == 0 {
-			r.Log.Error(ErrNilClient)
-			return ErrNilClient
+		instanceTracker := handler.ConnectionToStateMachineInstanceTracker
+		if instanceTracker == nil {
+			return "", ErrResyncCluster(
+				fmt.Errorf("resyncCluster: resync: instance tracker is nil in handler instance"),
+			)
 		}
-		currContext = &currContexts[0]
-	} else {
-		allContexts, ok := ctx.Value(models.AllKubeClusterKey).([]models.K8sContext)
-		if !ok || len(allContexts) == 0 {
-			r.Log.Error(ErrNilClient)
-			return ErrNilClient
+
+		k8sCtxs, ok := ctx.Value(models.AllKubeClusterKey).([]*models.K8sContext)
+		if !ok || len(k8sCtxs) == 0 {
+			return "", ErrResyncCluster(
+				fmt.Errorf("resyncCluster: resync: %w", ErrEmptyCurrentK8sContext),
+			)
 		}
-		for _, ctx := range allContexts {
-			if ctx.ID == ctxID {
-				currContext = &ctx
+
+		var k8sCtx *models.K8sContext
+		for _, v := range k8sCtxs {
+			if v != nil && v.ID == k8scontextID {
+				k8sCtx = v
 				break
 			}
 		}
-	}
-	if currContext == nil {
-		r.Log.Error(ErrNilClient)
-		return ErrNilClient
-	}
-	if connectionTrackerSingleton.Get(currContext.ID) == "" {
-		newContextFound = true
-	}
-	kubeclient, err := currContext.GenerateKubeHandler()
-	if err != nil {
-		r.Log.Error(ErrNilClient)
-		return ErrNilClient
-	}
-	if (r.BrokerConn.IsEmpty() || newContextFound) && status != nil && status.Status == model.StatusEnabled {
-		endpoint, err := model.SubscribeToBroker(provider, kubeclient, r.brokerChannel, r.BrokerConn, connectionTrackerSingleton)
-		if err != nil {
-			r.Log.Error(ErrAddonSubscription(err))
-			return err
+
+		if k8sCtx == nil {
+			return "", ErrResyncCluster(
+				fmt.Errorf(
+					"resyncCluster: resync: no k8s context found in golang context for k8scontextID %s",
+					k8scontextID,
+				),
+			)
 		}
-		r.Log.Info("Connected to broker at:", endpoint)
-		connectionTrackerSingleton.Set(currContext.ID, endpoint)
-		connectionTrackerSingleton.Log(r.Log)
-		return nil
+
+		if k8sCtx.ConnectionID == "" {
+			return "", ErrResyncCluster(
+				fmt.Errorf(
+					"resyncCluster: resync: k8sCtx.ConnectionID is empty for k8scontextID %s",
+					k8scontextID,
+				),
+			)
+		}
+		connectionID := k8sCtx.ConnectionID
+
+		machine, ok := instanceTracker.Get(uuid.FromStringOrNil(connectionID))
+		if !ok || machine == nil {
+			return "", ErrResyncCluster(
+				fmt.Errorf(
+					"resyncCluster: resync: instance tracker does not contain machine for k8scontextID %s and connectionID %s",
+					k8scontextID,
+					connectionID,
+				),
+			)
+		}
+
+		if err := mhelpers.ResyncResources(ctx, machine); err != nil {
+			return "", ErrResyncCluster(
+				errors.Join(
+					fmt.Errorf(
+						"resyncCluster: resync: error resyncing resources for k8scontextID %s and connectionID %s",
+						k8scontextID,
+						connectionID,
+					),
+					err,
+				),
+			)
+		}
 	}
-
-	if r.BrokerConn.Info() == broker.NotConnected {
-		return ErrBrokerNotConnected
-	}
-
-	return nil
-}
-
-func (r *Resolver) deployMeshsync(ctx context.Context, provider models.Provider, ctxID string) (model.Status, error) {
-	//err := model.RunMeshSync(r.Config.KubeClient, false)
 	return model.StatusProcessing, nil
-}
-
-func (r *Resolver) connectToNats(ctx context.Context, provider models.Provider, k8scontextID string) (model.Status, error) {
-	err := r.connectToBroker(ctx, provider, k8scontextID)
-	if err != nil {
-		return model.StatusDisabled, err
-	}
-	return model.StatusConnected, nil
 }

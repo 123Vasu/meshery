@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,34 +17,43 @@ package system
 import (
 	"fmt"
 
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/constants"
+	c "github.com/meshery/meshery/mesheryctl/pkg/constants"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
+	meshkitkube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/pkg/errors"
-
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/constants"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
-	meshkitkube "github.com/layer5io/meshkit/utils/kubernetes"
-
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
+
+var linkDocUpdate = map[string]string{
+	"link":    "![update-usage](../../../images/update.png)",
+	"caption": "Usage of mesheryctl system update",
+}
+
+var updateUsageMsg = "Usage: mesheryctl system update [flags]\nRun 'mesheryctl system update --help' to see detailed help message"
 
 // updateCmd represents the update command
 var updateCmd = &cobra.Command{
 	Use:   "update",
 	Short: "Pull new Meshery images/manifest files.",
-	Long:  `Pull new Meshery container images and manifests from artifact repository.`,
+	Long: `Pull new Meshery container images and manifests from artifact repository.
+	Find more information at: https://docs.meshery.io/reference/mesheryctl/system/update`,
 	Example: `
 // Pull new Meshery images from Docker Hub. This does not update mesheryctl. This command may be executed while Meshery is running.
 mesheryctl system update
 
 // Pull the latest manifest files alone
 mesheryctl system update --skip-reset
-
-! Refer below image link for usage
-* Usage of mesheryctl system update
-# ![update-usage](/assets/img/mesheryctl/update.png)
 	`,
+	Annotations: linkDocUpdate,
+	Args: func(_ *cobra.Command, args []string) error {
+		if len(args) != 0 {
+			return utils.ErrInvalidArgument(fmt.Errorf("too many arguments specified\n\n%s", updateUsageMsg))
+		}
+		return nil
+	},
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		//Check prerequisite
 		hcOptions := &HealthCheckOptions{
@@ -54,25 +63,22 @@ mesheryctl system update --skip-reset
 		}
 		hc, err := NewHealthChecker(hcOptions)
 		if err != nil {
-			return errors.Wrapf(err, "failed to initialize healthchecker")
+			return err
 		}
 		return hc.RunPreflightHealthChecks()
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(args) != 0 {
-			return errors.New(utils.SystemLifeCycleError(fmt.Sprintf("this command takes no arguments. See '%s --help' for more information.\n", cmd.CommandPath()), "update"))
-		}
 		// Get viper instance used for context
 		mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			return errors.Wrap(err, "error processing config")
+			return err
 		}
 		// get the platform, channel and the version of the current context
 		// if a temp context is set using the -c flag, use it as the current context
 		if tempContext != "" {
 			err = mctlCfg.SetCurrentContext(tempContext)
 			if err != nil {
-				return errors.Wrap(err, "failed to set temporary context")
+				return ErrSetCurrentContext(err)
 			}
 		}
 		currCtx, err := mctlCfg.GetCurrentContext()
@@ -85,38 +91,41 @@ mesheryctl system update --skip-reset
 		}
 		if currCtx.GetVersion() != "latest" {
 			// ask confirmation if user has pinned the version in config
-			log.Infof("You have pinned version: %s in your current context", currCtx.GetVersion())
+			utils.Log.Infof("You have pinned version: %s in your current context", currCtx.GetVersion())
 			userResponse := false
 			if utils.SilentFlag {
 				userResponse = true
 			} else {
-				userResponse = utils.AskForConfirmation("Updating Meshery container images/manifest files will supersede the version to latest. Are you sure you want to continue")
+				userResponse, err = utils.AskForConfirmation("Updating Meshery container images/manifest files will supersede the version to latest. Are you sure you want to continue")
+				if err != nil {
+					return err
+				}
 			}
 
 			if !userResponse {
-				log.Info("Update aborted.")
+				utils.Log.Info("Update aborted.")
 				return nil
 			}
 			currCtx.SetVersion("latest")
 		}
 
-		log.Info("Updating Meshery...")
+		utils.Log.Info("Updating Meshery...")
 
 		switch currCtx.GetPlatform() {
-		case "docker":
-			log.Info("Updating Meshery containers")
+		case platformDocker:
+			utils.Log.Info("Updating Meshery containers")
 			err = utils.UpdateMesheryContainers()
 			if err != nil {
 				return errors.Wrap(err, utils.SystemError("failed to update Meshery containers"))
 			}
 
-			err = config.UpdateContextInConfig(viper.GetViper(), currCtx, mctlCfg.GetCurrentContextName())
+			err = config.UpdateContextInConfig(currCtx, mctlCfg.GetCurrentContextName())
 
 			if err != nil {
 				return err
 			}
 
-		case "kubernetes":
+		case platformKubernetes:
 			// create a client
 			kubeClient, err := meshkitkube.New([]byte(""))
 			if err != nil {
@@ -127,7 +136,7 @@ mesheryctl system update --skip-reset
 			if !utils.SkipResetFlag {
 
 				// Apply the latest helm chart along with the default image tag specified in the charts "stable-latest"
-				if err = applyHelmCharts(kubeClient, currCtx, mesheryImageVersion, false, meshkitkube.UPGRADE); err != nil {
+				if err = upgradeMesheryHelmCharts(kubeClient, currCtx, mesheryImageVersion); err != nil {
 					return errors.Wrap(err, "cannot update Meshery")
 				}
 			}
@@ -141,7 +150,7 @@ mesheryctl system update --skip-reset
 			}
 			hc, err := NewHealthChecker(hcOptions)
 			if err != nil {
-				return errors.Wrapf(err, "failed to initialize healthchecker")
+				return err
 			}
 			// If k8s is available in case of platform docker than we deploy operator
 			if err = hc.Run(); err != nil {
@@ -160,26 +169,33 @@ mesheryctl system update --skip-reset
 			}
 
 			currCtx.SetVersion("latest")
-			err = config.UpdateContextInConfig(viper.GetViper(), currCtx, mctlCfg.GetCurrentContextName())
+			err = config.UpdateContextInConfig(currCtx, mctlCfg.GetCurrentContextName())
 			if err != nil {
 				return err
 			}
 
-			log.Info("... updated Meshery in the Kubernetes Cluster.")
+			utils.Log.Info("... updated Meshery in the Kubernetes Cluster.")
 		}
 
-		log.Info("Meshery is now up-to-date")
+		utils.Log.Info("Meshery is now up-to-date")
 		return nil
 	},
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		latest, err := utils.GetLatestStableReleaseTag()
-		version := constants.GetMesheryctlVersion()
-		if err == nil && latest != version {
-			log.Printf("A new release of mesheryctl is available: %s → %s", version, latest)
-			log.Printf("https://github.com/layer5io/meshery/releases/tag/%s", latest)
-			log.Print("Check https://docs.meshery.io/guides/upgrade#upgrading-meshery-cli for instructions on how to update mesheryctl\n")
-		}
+		utils.CheckMesheryctlClientVersion(constants.GetMesheryctlVersion())
 	},
+}
+
+// applyHelmChartsFn applies the Meshery Helm charts. Tests replace it.
+var applyHelmChartsFn = applyHelmCharts
+
+// upgradeMesheryHelmCharts upgrades the Meshery Helm releases with the same
+// callback and provider URLs that system start installs them with. A Helm
+// upgrade with new values does not keep the release's previous values, so
+// leaving the URLs out would drop them from the Meshery deployment.
+func upgradeMesheryHelmCharts(kubeClient *meshkitkube.Client, currCtx *config.Context, mesheryImageVersion string) error {
+	callbackURL := viper.GetString(c.CallbackURLENV)
+	providerURL := viper.GetString(c.ProviderURLsENV)
+	return applyHelmChartsFn(kubeClient, currCtx, mesheryImageVersion, false, meshkitkube.UPGRADE, callbackURL, providerURL)
 }
 
 func init() {

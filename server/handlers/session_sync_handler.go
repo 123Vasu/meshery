@@ -6,7 +6,7 @@ import (
 
 	"encoding/json"
 
-	"github.com/layer5io/meshery/server/models"
+	"github.com/meshery/meshery/server/models"
 )
 
 type SessionSyncData struct {
@@ -19,17 +19,10 @@ type SessionSyncDataK8sConfig struct {
 	ContextName       string     `json:"name,omitempty"`
 	ClusterConfigured bool       `json:"clusterConfigured,omitempty"`
 	ConfiguredServer  string     `json:"server,omitempty"`
-	ClusterID         string     `json:"clusterID,omitempty"`
-	CreatedAt         *time.Time `json:"created_at,omitempty"`
-	UpdatedAt         *time.Time `json:"updated_at,omitempty"`
+	ClusterID         string     `json:"clusterId,omitempty"`
+	CreatedAt         *time.Time `json:"createdAt,omitempty"`
+	UpdatedAt         *time.Time `json:"updatedAt,omitempty"`
 }
-
-// swagger:route GET /api/system/sync SystemAPI idSystemSync
-// Handle GET request for config sync
-//
-// Used to send session data to the UI for initial sync
-// responses:
-// 	200: userLoadTestPrefsRespWrapper
 
 // SessionSyncHandler is used to send session data to the UI for initial sync
 func (h *Handler) SessionSyncHandler(w http.ResponseWriter, req *http.Request, prefObj *models.Preference, user *models.User, provider models.Provider) {
@@ -50,14 +43,22 @@ func (h *Handler) SessionSyncHandler(w http.ResponseWriter, req *http.Request, p
 	}
 	h.log.Debug("final list of active adapters: ", meshAdapters)
 	prefObj.MeshAdapters = meshAdapters
-	err := provider.RecordPreferences(req, user.UserID, prefObj)
+	respPref := prefObj
+	err := provider.RecordPreferences(req, user.ID.String(), prefObj)
 	if err != nil { // ignoring errors in this context
 		h.log.Error(ErrSaveSession(err))
+	} else {
+		updated := *prefObj
+		updated.UpdatedAt = time.Now()
+		respPref = &updated
 	}
 	s := []SessionSyncDataK8sConfig{}
-	k8scontexts, ok := req.Context().Value(models.AllKubeClusterKey).([]models.K8sContext)
+	k8scontexts, ok := req.Context().Value(models.AllKubeClusterKey).([]*models.K8sContext)
 	if ok {
 		for _, k8scontext := range k8scontexts {
+			if k8scontext == nil {
+				continue
+			}
 			var cid string
 			if k8scontext.KubernetesServerID != nil {
 				cid = k8scontext.KubernetesServerID.String()
@@ -74,15 +75,15 @@ func (h *Handler) SessionSyncHandler(w http.ResponseWriter, req *http.Request, p
 		}
 	}
 	data := SessionSyncData{
-		Preference: prefObj,
+		Preference: respPref,
 		K8sConfigs: s,
 	}
 
 	err = json.NewEncoder(w).Encode(data)
 	if err != nil {
 		obj := "user config data"
-		h.log.Error(ErrMarshal(err, obj))
-		http.Error(w, ErrMarshal(err, obj).Error(), http.StatusInternalServerError)
+		h.log.Error(models.ErrMarshal(err, obj))
+		writeMeshkitError(w, models.ErrMarshal(err, obj), http.StatusInternalServerError)
 		return
 	}
 }

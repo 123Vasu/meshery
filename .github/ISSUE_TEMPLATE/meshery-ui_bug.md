@@ -6,27 +6,27 @@ labels: component/ui, language/javascript, framework/react, kind/bug
 assignees: ''
 ---
 
-#### Current Behavior
+### Current Behavior
 <!-- A brief description of what the problem is. (e.g. I need to be able to...) -->
 
-#### Desired Behavior
+### Desired Behavior
 <!-- A brief description of the enhancement. -->
 
-#### Screenshots/Logs
+### Screenshots/Logs
 <!-- Add screenshots, if applicable, to help explain your problem. -->
 
-#### Environment
+### Environment
 
 - Browser: Chrome Safari Firefox
 - Host OS: Mac Linux Windows
 - Meshery Server Version: stable-v
-- Meshery Client Version: stable-v
 - Platform: Docker Kubernetes
 
 ---
 
-#### Contributor [Guides](https://docs.meshery.io/project/contributing) and [Handbook](https://layer5.io/community/handbook)
+### Contributor [Guides](https://docs.meshery.io/project/contributing) and [Handbook](https://meshery.io/community#handbook)
 
-- 🎨 Wireframes and designs for Meshery UI in [Figma](https://www.figma.com/file/SMP3zxOjZztdOLtgN4dS2W/Meshery-UI)
+- 🎨 Wireframes and [designs for Meshery UI](https://www.figma.com/file/SMP3zxOjZztdOLtgN4dS2W/Meshery-UI) in Figma [(open invite)](https://www.figma.com/team_invite/redeem/GvB8SudhEOoq3JOvoLaoMs)
 - 🖥 [Contributing to Meshery UI](https://docs.meshery.io/project/contributing/contributing-ui)
-- 🙋🏾🙋🏼 Questions: [Discussion Forum](https://discuss.layer5.io) and [Community Slack](http://slack.layer5.io)
+- 🙋🏾🙋🏼 Questions: [Discussion Forum](https://discuss.meshery.io) and [Community Slack](https://slack.meshery.io)
+- 📺 [Self-paced Contributor Trainings](https://meshery.io/talks-and-trainings#trainings)

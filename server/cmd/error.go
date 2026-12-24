@@ -1,20 +1,24 @@
 package main
 
-import "github.com/layer5io/meshkit/errors"
+import "github.com/meshery/meshkit/errors"
 
+// Please reference the following before contributing an error code:
+// https://docs.meshery.io/project/contributing/contributing-error
+// https://github.com/meshery/meshkit/blob/master/errors/errors.go
 const (
-	ErrCreatingUUIDInstanceCode                   = "2251"
-	ErrRegisteringMesheryOAMTraitsCode            = "2241"
-	ErrRegisteringMesheryOAMWorkloadsCode         = "2242"
-	ErrRetrievingUserHomeDirectoryCode            = "2243"
-	ErrCreatingUserDataDirectoryCode              = "2244"
-	ErrCreatingMapPreferencePersisterInstanceCode = "2245"
-	ErrDatabaseAutoMigrationCode                  = "2246"
-	ErrInvalidURLSkippingProviderCode             = "2247"
-	ErrListenAndServeCode                         = "2248"
-	ErrCleaningUpLocalProviderCode                = "2249"
-	ErrClosingDatabaseInstanceCode                = "2250"
-	ErrInitializingRegistryManagerCode            = "2251"
+	ErrCreatingUUIDInstanceCode                   = "meshery-server-1001"
+	ErrRegisteringMesheryOAMTraitsCode            = "meshery-server-1002"
+	ErrRegisteringMesheryOAMWorkloadsCode         = "meshery-server-1003"
+	ErrRetrievingUserHomeDirectoryCode            = "meshery-server-1004"
+	ErrCreatingUserDataDirectoryCode              = "meshery-server-1005"
+	ErrCreatingMapPreferencePersisterInstanceCode = "meshery-server-1006"
+	ErrDatabaseAutoMigrationCode                  = "meshery-server-1007"
+	ErrInvalidURLSkippingProviderCode             = "meshery-server-1008"
+	ErrListenAndServeCode                         = "meshery-server-1009"
+	ErrCleaningUpLocalProviderCode                = "meshery-server-1010"
+	ErrClosingDatabaseInstanceCode                = "meshery-server-1011"
+	ErrInitializingRegistryManagerCode            = "meshery-server-1012"
+	ErrInitializingKeysRegistrationCode           = "meshery-server-1013"
 )
 
 func ErrInitializingRegistryManager(err error) error {
@@ -63,4 +67,8 @@ func ErrCleaningUpLocalProvider(err error) error {
 
 func ErrClosingDatabaseInstance(err error) error {
 	return errors.New(ErrClosingDatabaseInstanceCode, errors.Alert, []string{"Error closing database instance"}, []string{"Error closing database instance: ", err.Error()}, []string{}, []string{})
+}
+
+func ErrInitializingKeysRegistration(err error) error {
+	return errors.New(ErrInitializingKeysRegistrationCode, errors.Fatal, []string{"could not initialize keys registry manager"}, []string{err.Error()}, []string{"could not migrate tables into the database"}, []string{"make sure the database instance passed is not nil"})
 }

@@ -1,28 +1,14 @@
 package model
 
 import (
-	"context"
 	"database/sql"
 	"strings"
 	"sync"
 
-	"github.com/layer5io/meshery/server/handlers"
-	"github.com/layer5io/meshery/server/models"
-	"github.com/layer5io/meshkit/broker"
-	"github.com/layer5io/meshkit/database"
-	"github.com/layer5io/meshkit/logger"
-	"github.com/layer5io/meshkit/models/controllers"
-	"github.com/layer5io/meshkit/utils"
-	"github.com/layer5io/meshkit/utils/broadcast"
-	mesherykube "github.com/layer5io/meshkit/utils/kubernetes"
-	meshsyncmodel "github.com/layer5io/meshsync/pkg/model"
-	"github.com/sirupsen/logrus"
-	"github.com/spf13/viper"
-)
-
-// to be moved elsewhere
-const (
-	chartRepo = "https://meshery.github.io/meshery.io/charts"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/logger"
+	"github.com/meshery/meshkit/models/controllers"
 )
 
 var (
@@ -31,16 +17,11 @@ var (
 		MeshTypeLinkerd:            {"linkerd-system"},
 		MeshTypeCiliumServiceMesh:  {"kube-system"},
 		MeshTypeConsul:             {"consul-system"},
-		MeshTypeOctarine:           {"octarine-system"},
 		MeshTypeTraefikMesh:        {"traefik-system"},
-		MeshTypeOpenServiceMesh:    {"osm-system"},
 		MeshTypeKuma:               {"kuma-system"},
-		MeshTypeNginxServiceMesh:   {"nginx-system"},
 		MeshTypeNetworkServiceMesh: {"nsm-system"},
-		MeshTypeCitrixServiceMesh:  {"citrix-system"},
-		MeshTypeAppMesh:            {"appmesh-system"},
 		//Any namespace added or appended above should also be appended on the AllMesh array
-		MeshTypeAllMesh: {"istio-system", "linkerd-system", "consul-system", "octarine-system", "traefik-system", "osm-system", "kuma-system", "nginx-system", "nsm-system", "citrix-system", "appmesh-system"},
+		MeshTypeAllMesh: {"istio-system", "linkerd-system", "consul-system", "traefik-system", "kuma-system", "nsm-system"},
 	}
 
 	addonPortSelector = map[string]string{
@@ -57,240 +38,6 @@ var (
 		MeshTypeCiliumServiceMesh: {"cilium"},
 	}
 )
-
-// listernToEvents - scale this function with the number of channels
-func ListernToEvents(log logger.Handler,
-	handler *database.Handler,
-	datach chan *broker.Message,
-	meshsyncCh chan struct{},
-	broadcast broadcast.Broadcaster,
-) {
-	var wg sync.WaitGroup
-	for msg := range datach {
-		wg.Add(1)
-		go persistData(*msg, log, handler, meshsyncCh, broadcast, &wg)
-	}
-
-	wg.Wait()
-}
-
-// persistData - scale this function with the number of events to persist
-func persistData(msg broker.Message,
-	log logger.Handler,
-	handler *database.Handler,
-	meshsyncCh chan struct{},
-	broadcaster broadcast.Broadcaster,
-	wg *sync.WaitGroup,
-) {
-	defer wg.Done()
-	objectJSON, _ := utils.Marshal(msg.Object)
-	switch msg.ObjectType {
-	case broker.MeshSync:
-		object := meshsyncmodel.Object{}
-		err := utils.Unmarshal(string(objectJSON), &object)
-		if err != nil {
-			log.Error(err)
-			return
-		}
-
-		// persist the object
-		log.Info("Incoming object: ", object.ObjectMeta.Name, ", kind: ", object.Kind)
-		if object.ObjectMeta.Name == "meshery-operator" || object.ObjectMeta.Name == "meshery-broker" || object.ObjectMeta.Name == "meshery-meshsync" {
-			broadcaster.Submit(broadcast.BroadcastMessage{
-				Source: broadcast.OperatorSyncChannel,
-				Data:   false,
-				Type:   "health",
-			})
-		}
-
-		err = recordMeshSyncData(msg.EventType, handler, &object)
-		if err != nil {
-			log.Error(err)
-			return
-		}
-		if meshsyncCh != nil {
-			meshsyncCh <- struct{}{}
-		}
-	case broker.SMI:
-		log.Info("Received SMI Result")
-	}
-}
-
-func PersistClusterNames(
-	ctx context.Context,
-	log logger.Handler,
-	handler *database.Handler,
-	meshsyncCh chan struct{},
-) {
-	k8sContexts, ok := ctx.Value(models.KubeClustersKey).([]models.K8sContext)
-	if !ok {
-		return
-	}
-	for _, clusterConfig := range k8sContexts {
-		clusterName := clusterConfig.Cluster["name"].(string)
-		clusterID := clusterConfig.KubernetesServerID.String()
-		object := meshsyncmodel.Object{
-			Kind: "Cluster",
-			ObjectMeta: &meshsyncmodel.ResourceObjectMeta{
-				Name:      clusterName,
-				ClusterID: clusterID,
-			},
-			ClusterID: clusterID,
-		}
-
-		// persist the object
-		log.Info("Incoming object: ", object.ObjectMeta.Name, ", kind: ", object.Kind)
-		err := recordMeshSyncData(broker.Add, handler, &object)
-		if err != nil {
-			log.Error(err)
-		}
-	}
-	if meshsyncCh != nil {
-		meshsyncCh <- struct{}{}
-	}
-}
-
-func applyYaml(client *mesherykube.Client, delete bool, file string) error {
-	contents, err := utils.ReadRemoteFile(file)
-	if err != nil {
-		return err
-	}
-
-	err = client.ApplyManifest([]byte(contents), mesherykube.ApplyOptions{
-		Namespace: Namespace,
-		Update:    true,
-		Delete:    delete,
-	})
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// installs operator
-// To be depricated
-func installUsingHelm(client *mesherykube.Client, delete bool, adapterTracker models.AdaptersTrackerInterface) error {
-	// retrieving meshery's version to apply the appropriate chart
-	mesheryReleaseVersion := viper.GetString("BUILD")
-	if mesheryReleaseVersion == "" || mesheryReleaseVersion == "Not Set" || mesheryReleaseVersion == "edge-latest" {
-		_, latestRelease, err := handlers.CheckLatestVersion(mesheryReleaseVersion)
-		// if unable to fetch latest release tag, meshkit helm functions handle
-		// this automatically fetch the latest one
-		if err != nil {
-			logrus.Errorf("Couldn't check release tag: %s. Will use latest version", err)
-			mesheryReleaseVersion = ""
-		} else {
-			mesheryReleaseVersion = latestRelease
-		}
-	}
-	var (
-		act   = mesherykube.INSTALL
-		chart = "meshery-operator"
-	)
-	if delete {
-		act = mesherykube.UNINSTALL
-	}
-	// a basic check to see if meshery is installed in cluster
-	// this helps decide what chart should be used for installing operator
-	if viper.GetString("KUBERNETES_SERVICE_HOST") != "" {
-		// act = mesherykube.UPGRADE
-		chart = "meshery"
-	}
-
-	err := client.ApplyHelmChart(mesherykube.ApplyHelmChartConfig{
-		Namespace:   "meshery",
-		ReleaseName: "meshery-operator",
-		ChartLocation: mesherykube.HelmChartLocation{
-			Repository: chartRepo,
-			Chart:      chart,
-			Version:    mesheryReleaseVersion,
-		},
-		// CreateNamespace doesn't have any effect when the action is UNINSTALL
-		CreateNamespace: true,
-		Action:          act,
-	})
-	if err != nil {
-		return ErrApplyHelmChart(err)
-	}
-
-	return nil
-}
-
-// SetOverrideValues detects the currently insalled adapters and sets appropriate
-// overrides so as to not uninstall them. It also sets override values for
-// operator so that it can be enabled or disabled depending on the need
-
-// to be depricated
-func SetOverrideValues(delete bool, adapterTracker models.AdaptersTrackerInterface) map[string]interface{} {
-	installedAdapters := make([]string, 0)
-	adapters := adapterTracker.GetAdapters(context.TODO())
-
-	for _, adapter := range adapters {
-		if adapter.Name != "" {
-			installedAdapters = append(installedAdapters, strings.Split(adapter.Location, ":")[0])
-		}
-	}
-
-	overrideValues := map[string]interface{}{
-		"fullnameOverride": "meshery-operator",
-		"meshery": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-istio": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-cilium": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-linkerd": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-consul": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-kuma": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-osm": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-nsm": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-nginx-sm": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-traefik-mesh": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-cpx": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-app-mesh": map[string]interface{}{
-			"enabled": false,
-		},
-		"meshery-operator": map[string]interface{}{
-			"enabled": true,
-		},
-	}
-
-	for _, adapter := range installedAdapters {
-		if _, ok := overrideValues[adapter]; ok {
-			overrideValues[adapter] = map[string]interface{}{
-				"enabled": true,
-			}
-		}
-	}
-
-	if delete {
-		overrideValues["meshery-operator"] = map[string]interface{}{
-			"enabled": false,
-		}
-	}
-
-	return overrideValues
-}
 
 // K8sConnectionTracker keeps track of BrokerURLs per kubernetes context
 type K8sConnectionTracker struct {
@@ -309,7 +56,7 @@ func (k *K8sConnectionTracker) Set(id string, url string) {
 	k.contextToBroker[id] = url
 }
 
-// Takes a set of endpoints and discard the current endpoint if its not present in the set
+// ResetEndpoints takes a set of endpoints and discards any tracked endpoint that is not present in the set.
 func (k *K8sConnectionTracker) ResetEndpoints(available map[string]bool) {
 	k.mx.Lock()
 	defer k.mx.Unlock()
@@ -336,7 +83,7 @@ func (k *K8sConnectionTracker) Get(id string) (url string) {
 	return
 }
 
-// Takes the meshkit Logger and logs a comma separated list of currently tracked Broker Endpoints
+// Log takes the meshkit Logger and logs a comma-separated list of currently tracked broker endpoints.
 func (k *K8sConnectionTracker) Log(l logger.Handler) {
 	var e = "Connected broker endpoints : "
 	k.mx.Lock()
@@ -372,31 +119,145 @@ func GetInternalControllerStatus(status controllers.MesheryControllerStatus) Mes
 
 	case controllers.Unknown:
 		return MesheryControllerStatusUnkown
+
+	case controllers.Undeployed:
+		return MesheryControllerStatusUndeployed
+
+	case controllers.Enabled:
+		return MesheryControllerStatusEnabled
+
+	case controllers.Running:
+		return MesheryControllerStatusRunning
+
+	case controllers.Connected:
+		return MesheryControllerStatusConnected
 	}
 	return ""
 }
 
-// SelectivelyFetchNamespaces fetches the an array of namespaces from DB based on ClusterIDs (or KubernetesServerIDs) passed as param
-func SelectivelyFetchNamespaces(cids []string, provider models.Provider) ([]string, error) {
-	namespaces := make([]string, 0)
-	var rows *sql.Rows
-	var err error
-	rows, err = provider.GetGenericPersister().Raw("SELECT DISTINCT rom.name as name FROM objects o LEFT JOIN resource_object_meta rom ON o.id = rom.id WHERE o.kind = 'Namespace' AND o.cluster_id IN ?", cids).Rows()
+func CheckIfBrokerEventExistsInArray(event broker.EventType, events []broker.EventType) bool {
+	for _, e := range events {
+		if e == event {
+			return true
+		}
+	}
+	return false
+}
 
+func GetMesheryBrokerEventTypesFromArray(events []MeshSyncEventType) []broker.EventType {
+	var brokerEvents []broker.EventType
+	for _, event := range events {
+		brokerEvents = append(brokerEvents, GetMesheryBrokerEventTypes(event))
+	}
+	return brokerEvents
+}
+
+func GetMesheryBrokerEventTypes(event MeshSyncEventType) broker.EventType {
+	switch event {
+	case MeshSyncEventTypeAdded:
+		return broker.Add
+	case MeshSyncEventTypeDeleted:
+		return broker.Delete
+	case MeshSyncEventTypeModified:
+		return broker.Update
+	}
+	return ""
+}
+
+// SelectivelyFetchNamespaces fetches an array of distinct non-empty namespaces from DB based on ClusterIDs (or KubernetesServerIDs) passed as param
+func SelectivelyFetchNamespaces(cids []string, provider models.GenericPersisterGetter) (namespaces []string, err error) {
+	namespaces = make([]string, 0)
+	cids = dedupeNonEmptyStrings(cids)
+	if len(cids) == 0 || provider == nil {
+		return namespaces, nil
+	}
+	db := provider.GetGenericPersister()
+	if db == nil || db.DB == nil {
+		return namespaces, nil
+	}
+
+	var rows *sql.Rows
+	rows, err = db.Raw(
+		"SELECT DISTINCT rom.name as name FROM kubernetes_resources kr INNER JOIN kubernetes_resource_object_meta rom ON kr.id = rom.id WHERE kr.kind = 'Namespace' AND kr.cluster_id IN ? AND rom.name IS NOT NULL AND rom.name != ''",
+		cids,
+	).Rows()
 	if err != nil {
 		return nil, err
 	}
 
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); err == nil && closeErr != nil {
+			err = closeErr
+		}
+	}()
 
 	for rows.Next() {
-		var name string
-		err := rows.Scan(&name)
-		if err != nil {
+		var name sql.NullString
+		if err = rows.Scan(&name); err != nil {
 			return nil, err
 		}
+		// Defense in depth: the query already filters NULL and empty names.
+		if !name.Valid || name.String == "" {
+			continue
+		}
 
-		namespaces = append(namespaces, name)
+		namespaces = append(namespaces, name.String)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
 	return namespaces, nil
+}
+
+// dedupeNonEmptyStrings preserves order while removing empty strings and duplicates.
+func dedupeNonEmptyStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	uniq := make([]string, 0, len(values))
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			uniq = append(uniq, v)
+		}
+	}
+	return uniq
+}
+
+// dedupeMeshTypes preserves order while removing duplicate MeshType selectors.
+func dedupeMeshTypes(selectors []MeshType) []MeshType {
+	if len(selectors) == 0 {
+		return nil
+	}
+	seen := make(map[MeshType]struct{}, len(selectors))
+	uniq := make([]MeshType, 0, len(selectors))
+	for _, s := range selectors {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			uniq = append(uniq, s)
+		}
+	}
+	return uniq
+}
+
+// collectMeshNamespaces returns the deduplicated control-plane namespaces for selectors
+// along with a lookup map from namespace back to matching selectors.
+func collectMeshNamespaces(selectors []MeshType) ([]string, map[string][]MeshType) {
+	nsSeen := make(map[string]struct{})
+	allNamespaces := make([]string, 0)
+	nsToMeshTypes := make(map[string][]MeshType)
+	for _, selector := range selectors {
+		for _, ns := range controlPlaneNamespace[selector] {
+			nsToMeshTypes[ns] = append(nsToMeshTypes[ns], selector)
+			if _, ok := nsSeen[ns]; !ok {
+				nsSeen[ns] = struct{}{}
+				allNamespaces = append(allNamespaces, ns)
+			}
+		}
+	}
+	return allNamespaces, nsToMeshTypes
 }

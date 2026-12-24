@@ -1,164 +1,180 @@
 package core
 
 import (
-	"crypto/rand"
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"math/big"
-	mathrand "math/rand"
+	"io"
+	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/gofrs/uuid"
-	"github.com/layer5io/meshery/server/models/pattern/patterns/k8s"
-	"github.com/layer5io/meshery/server/models/pattern/utils"
-	"github.com/layer5io/meshkit/models/oam/core/v1alpha1"
-	"github.com/sirupsen/logrus"
+	"github.com/meshery/meshkit/encoding"
+	"github.com/meshery/meshkit/logger"
+	registry "github.com/meshery/meshkit/models/meshmodel/registry"
+	regv1beta1 "github.com/meshery/meshkit/models/meshmodel/registry/v1beta1"
+	mutils "github.com/meshery/meshkit/utils"
+	"github.com/meshery/meshkit/utils/manifests"
+	schemacore "github.com/meshery/schemas/models/core"
+	"github.com/meshery/schemas/models/v1beta1/capability"
+	"github.com/meshery/schemas/models/v1beta2/component"
+	schemav1beta3 "github.com/meshery/schemas/models/v1beta3"
+	componentv1beta3 "github.com/meshery/schemas/models/v1beta3/component"
+	pattern "github.com/meshery/schemas/models/v1beta3/design"
 	cytoscapejs "gonum.org/v1/gonum/graph/formats/cytoscapejs"
 	"gopkg.in/yaml.v2"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Pattern is the golang representation of the Pattern
-// config file model
-type Pattern struct {
-	// Name is the human-readable, display-friendly descriptor of the pattern
-	Name string `yaml:"name,omitempty" json:"name,omitempty"`
-	//Vars will be used to configure the pattern when it is imported from other patterns.
-	Vars map[string]interface{} `yaml:"vars,omitempty" json:"vars,omitempty"`
-	// PatternID is the moniker use to uniquely identify any given pattern
-	// Convention: SMP-###-v#.#.#
-	PatternID string              `yaml:"patternID,omitempty" json:"patternID,omitempty"`
-	Services  map[string]*Service `yaml:"services,omitempty" json:"services,omitempty"`
+type prettifier bool
+
+/*
+This function is deprecated and will be removed in the future. Dont Rely on this function or prettification of schema
+*/
+func (p prettifier) Prettify(m map[string]interface{}, isSchema bool) map[string]interface{} {
+	return m
+
 }
 
-// Service represents the services defined within the appfile
-type Service struct {
-	// ID is the id of the service and is completely internal to
-	// Meshery Server and meshery providers
-	ID *uuid.UUID `yaml:"id,omitempty" json:"id,omitempty"`
-	// Name is the name of the service and is an optional parameter
-	// If given then this supercedes the name of the service inherited
-	// from the parent
-	Name        string            `yaml:"name,omitempty" json:"name,omitempty"`
-	Type        string            `yaml:"type,omitempty" json:"type,omitempty"`
-	APIVersion  string            `yaml:"apiVersion,omitempty" json:"apiVersion,omitempty"`
-	Namespace   string            `yaml:"namespace" json:"namespace"`
-	Version     string            `yaml:"version,omitempty" json:"version,omitempty"`
-	Model       string            `yaml:"model,omitempty" json:"model,omitempty"`
-	Labels      map[string]string `yaml:"labels,omitempty" json:"labels,omitempty"`
-	Annotations map[string]string `yaml:"annotations,omitempty" json:"annotations,omitempty"`
-	// DependsOn correlates one or more objects as a required dependency of this service
-	// DependsOn is used to determine sequence of operations
-	DependsOn []string `yaml:"dependsOn,omitempty" json:"dependsOn,omitempty"`
+/*
+This function is deprecated and will be removed in the future. Dont Rely on this function or prettification of schema
+Note: We are keeping this function for backward compatibility with older designs
+*/
+func (p prettifier) DePrettify(m map[string]interface{}, isSchema bool) map[string]interface{} {
+	res := ConvertMapInterfaceMapString(m, false, isSchema)
+	out, ok := res.(map[string]interface{})
+	if !ok {
+		fmt.Println("failed to cast")
+	}
+	return out
 
-	Settings map[string]interface{} `yaml:"settings,omitempty" json:"settings,omitempty"`
-	Traits   map[string]interface{} `yaml:"traits,omitempty" json:"traits,omitempty"`
+}
+
+// ConvertMapInterfaceMapString converts map[interface{}]interface{} => map[string]interface{}
+// It will also convert []interface{} => []string
+// TODO: migrate this to generate a ui schema
+func ConvertMapInterfaceMapString(v interface{}, prettify bool, isSchema bool) interface{} {
+	switch x := v.(type) {
+	case map[interface{}]interface{}:
+		m := map[string]interface{}{}
+		for k, v2 := range x {
+			switch k2 := k.(type) {
+			case string:
+				if isSchema && k2 == "enum" { //While schema prettification, ENUMS are end system defined end user input and therefore should not be prettified/deprettified
+					m[k2] = v2
+					continue
+				}
+				newmap := ConvertMapInterfaceMapString(v2, prettify, isSchema)
+				if isSchema && isSpecialKey(k2) { //Few special keys in schema should not be prettified
+					m[k2] = newmap
+				} else if prettify {
+					m[manifests.FormatToReadableString(k2)] = newmap
+				} else {
+					m[manifests.DeFormatReadableString(k2)] = newmap
+				}
+			default:
+				m[fmt.Sprint(k)] = ConvertMapInterfaceMapString(v2, prettify, isSchema)
+			}
+		}
+		return m
+
+	case []interface{}:
+		x2 := make([]interface{}, len(x))
+		for i, v2 := range x {
+			x2[i] = ConvertMapInterfaceMapString(v2, prettify, isSchema)
+		}
+		return x2
+	case map[string]interface{}:
+		m := map[string]interface{}{}
+		// foundFormatIntOrString := false
+		for k, v2 := range x {
+			if isSchema && k == "enum" { //While schema prettification, ENUMS are end system defined end user input and therefore should not be prettified/deprettified
+				m[k] = v2
+				continue
+			}
+			newmap := ConvertMapInterfaceMapString(v2, prettify, isSchema)
+			if isSchema && isSpecialKey(k) {
+				m[k] = newmap
+			} else if prettify {
+				m[manifests.FormatToReadableString(k)] = newmap
+			} else {
+				m[manifests.DeFormatReadableString(k)] = newmap
+			}
+		}
+		return m
+	case string:
+		if isSchema {
+			if prettify {
+				return manifests.FormatToReadableString(x) //Whitespace formatting should be done at the time of prettification only
+			}
+			return manifests.DeFormatReadableString(x)
+		}
+	}
+	return v
+}
+
+// These keys should not be prettified to "any Of", "all Of" and "one Of"
+var keysToNotPrettifyOnSchema = []string{"anyOf", "allOf", "oneOf"}
+
+func isSpecialKey(k string) bool {
+	for _, k0 := range keysToNotPrettifyOnSchema {
+		if k0 == k {
+			return true
+		}
+	}
+	return false
+}
+
+// In case of any breaking change or bug caused by this,
+// set this to false and the whitespace addition in schema generated/consumed would be
+// removed (will go back to default behavior).
+const Format prettifier = true
+
+type DryRunResponseWrapper struct {
+	//When success is true, error will be nil and Component will contain the structure of the component as it will look after deployment
+	//When success is false, error will contain the errors. And Component will be set to Nil
+	Success   bool                           `json:"success"`
+	Error     *DryRunResponse                `json:"error"`
+	Component *component.ComponentDefinition `json:"component"` //component.ComponentDefinition is synonymous with Component. Later component.ComponentDefinition is to be changed to "Component"
+}
+type DryRunResponse struct {
+	Status string
+	Causes []DryRunFailureCause
+}
+
+type DryRunFailureCause struct {
+	Type      string //Type of error
+	Message   string //Error message
+	FieldPath string //Dot separated field path inside service. (For eg: <name>.settings.spec.containers (for pod) or <name>.annotations ) where <name> is the name of service/component
 }
 
 // NewPatternFile takes in raw yaml and encodes it into a construct
-func NewPatternFile(yml []byte) (af Pattern, err error) {
-	err = yaml.Unmarshal(yml, &af)
+func NewPatternFile(yml []byte) (patternFile pattern.PatternFile, err error) {
+	err = encoding.Unmarshal(yml, &patternFile)
 	if err != nil {
-		return af, err
+		return patternFile, err
 	}
-	for svcName, svc := range af.Services {
+	for i, component := range patternFile.Components {
+		if component == nil {
+			return patternFile, fmt.Errorf("component at index %d of the design is empty", i)
+		}
 		// If an explicit name is not given to the service then use
 		// the service identifier as its name
-		if svc.Name == "" {
-			svc.Name = svcName
+		if component.DisplayName == "" {
+			component.DisplayName = component.ID.String()
 		}
 
-		svc.Settings = utils.RecursiveCastMapStringInterfaceToMapStringInterface(svc.Settings)
-		svc.Traits = utils.RecursiveCastMapStringInterfaceToMapStringInterface(svc.Traits)
+		component.Configuration = mutils.RecursiveCastMapStringInterfaceToMapStringInterface(component.Configuration)
 
-		if svc.Settings == nil {
-			svc.Settings = map[string]interface{}{}
-		}
-		if svc.Traits == nil {
-			svc.Traits = map[string]interface{}{}
+		if component.Configuration == nil {
+			component.Configuration = map[string]interface{}{}
 		}
 	}
 
 	return
 }
 
-// GetApplicationComponent generates OAM Application Components from the
-// the given Pattern file
-func (p *Pattern) GetApplicationComponent(name string) (v1alpha1.Component, error) {
-	svc, ok := p.Services[name]
-	if !ok {
-		return v1alpha1.Component{}, fmt.Errorf("invalid service name")
-	}
-	comp := v1alpha1.Component{
-		TypeMeta: v1.TypeMeta{Kind: "Component", APIVersion: "core.oam.dev/v1alpha2"},
-		ObjectMeta: v1.ObjectMeta{
-			Name:        svc.Name,
-			Namespace:   svc.Namespace,
-			Labels:      svc.Labels,
-			Annotations: svc.Annotations,
-		},
-		Spec: v1alpha1.ComponentSpec{
-			Type:       svc.Type,
-			Version:    svc.Version,
-			Model:      svc.Model,
-			APIVersion: svc.APIVersion,
-			Settings:   svc.Settings,
-		},
-	}
-	if comp.ObjectMeta.Labels == nil {
-		comp.ObjectMeta.Labels = make(map[string]string)
-	}
-	comp.ObjectMeta.Labels["resource.pattern.meshery.io/id"] = svc.ID.String() //set the patternID to track back the object
-	return comp, nil
-}
-
-// GenerateApplicationConfiguration generates OAM Application Configuration from the
-// the given Pattern file for a particular deploymnet
-func (p *Pattern) GenerateApplicationConfiguration() (v1alpha1.Configuration, error) {
-	config := v1alpha1.Configuration{
-		TypeMeta:   v1.TypeMeta{Kind: "ApplicationConfiguration", APIVersion: "core.oam.dev/v1alpha2"},
-		ObjectMeta: v1.ObjectMeta{Name: p.Name},
-	}
-
-	// Create configs for each component
-	for k, v := range p.Services {
-		// Indicates that map for properties is not empty
-		if len(v.Traits) > 0 {
-			specComp := v1alpha1.ConfigurationSpecComponent{
-				ComponentName: k,
-			}
-
-			for k2, v2 := range v.Traits {
-				castToMap, ok := v2.(map[string]interface{})
-
-				trait := v1alpha1.ConfigurationSpecComponentTrait{
-					Name: k2,
-				}
-
-				if !ok {
-					castToMap = map[string]interface{}{}
-				}
-
-				trait.Properties = castToMap
-
-				specComp.Traits = append(specComp.Traits, trait)
-			}
-
-			config.Spec.Components = append(config.Spec.Components, specComp)
-		}
-	}
-
-	return config, nil
-}
-
-// GetServiceType returns the type of the service
-func (p *Pattern) GetServiceType(name string) string {
-	return p.Services[name].Type
-}
-
 // ToCytoscapeJS converts pattern file into cytoscape object
-func (p *Pattern) ToCytoscapeJS() (cytoscapejs.GraphElem, error) {
+func ToCytoscapeJS(patternFile *pattern.PatternFile, log logger.Handler) (cytoscapejs.GraphElem, error) {
 	var cy cytoscapejs.GraphElem
 
 	// Not specifying any cytoscapejs layout
@@ -168,12 +184,12 @@ func (p *Pattern) ToCytoscapeJS() (cytoscapejs.GraphElem, error) {
 	// client side
 
 	// Set up the nodes
-	for name, svc := range p.Services {
+	for _, cmp := range patternFile.Components {
 		elemData := cytoscapejs.ElemData{
-			ID: getCytoscapeElementID(name, svc),
+			ID: getCytoscapeElementID(cmp.ID.String(), cmp, log),
 		}
 
-		elemPosition, err := getCytoscapeJSPosition(svc)
+		elemPosition, err := getCytoscapeJSPosition(cmp, log)
 		if err != nil {
 			return cy, err
 		}
@@ -183,8 +199,8 @@ func (p *Pattern) ToCytoscapeJS() (cytoscapejs.GraphElem, error) {
 			Position:   &elemPosition,
 			Selectable: true,
 			Grabbable:  true,
-			Scratch: map[string]Service{
-				"_data": *svc,
+			Scratch: map[string]component.ComponentDefinition{
+				"_data": *cmp,
 			},
 		}
 
@@ -194,95 +210,44 @@ func (p *Pattern) ToCytoscapeJS() (cytoscapejs.GraphElem, error) {
 	return cy, nil
 }
 
-// ToYAML converts a patternfile to yaml
-func (p *Pattern) ToYAML() ([]byte, error) {
-	return yaml.Marshal(p)
-}
-
-// NewPatternFileFromCytoscapeJSJSON takes in CytoscapeJS JSON
-// and creates a PatternFile from it
-func NewPatternFileFromCytoscapeJSJSON(name string, byt []byte) (Pattern, error) {
+// NewPatternFileFromCytoscapeJSJSON builds a design from CytoscapeJS elements.
+// An element's position, when present, overrides the position in scratch._data.
+// Conversion failures return a MeshKit error and may leave a partial design.
+func NewPatternFileFromCytoscapeJSJSON(name string, byt []byte) (pattern.PatternFile, error) {
 	// Unmarshal data into cytoscape struct
 	var cy cytoscapejs.GraphElem
 	if err := json.Unmarshal(byt, &cy); err != nil {
-		return Pattern{}, err
+		return pattern.PatternFile{}, ErrPatternFromCytoscape(err)
 	}
+
 	if name == "" {
 		name = "MesheryGeneratedPattern"
 	}
+
+	id := uuid.Must(uuid.NewV4())
 	// Convert cytoscape struct to patternfile
-	pf := Pattern{
-		Name:     name,
-		Services: make(map[string]*Service),
+	pf := pattern.PatternFile{
+		ID:         id,
+		Name:       name,
+		Components: []*component.ComponentDefinition{},
 	}
-	dependsOnMap := make(map[string][]string, 0) //used to figure out dependencies from traits.meshmap.parent
-	eleToSvc := make(map[string]string)          //used to map cyto element ID uniquely to the name of the service created.
-	countDuplicates := make(map[string]int)
-	//store the names of services and their count
-	err := processCytoElementsWithPattern(cy.Elements, &pf, func(svc Service, ele cytoscapejs.Element) error {
-		name := svc.Name
-		countDuplicates[name]++
+
+	err := processCytoElementsWithPattern(cy.Elements, func(comp component.ComponentDefinition, ele cytoscapejs.Element) error {
+		pf.Components = append(pf.Components, &comp)
 		return nil
 	})
+
 	if err != nil {
-		return pf, err
+		return pf, ErrPatternFromCytoscape(err)
 	}
 
-	//Populate the dependsOn field with appropriate unique service names
-	err = processCytoElementsWithPattern(cy.Elements, &pf, func(svc Service, ele cytoscapejs.Element) error {
-		//Extract parents, if present
-		m, ok := svc.Traits["meshmap"].(map[string]interface{})
-		if ok {
-			parentID, ok := m["parent"].(string)
-			if ok { //If it does not have a parent then we can skip and we dont make it depend on anything
-				elementID, ok := m["id"].(string)
-				if !ok {
-					return fmt.Errorf("required meshmap trait field: \"id\" missing")
-				}
-				dependsOnMap[elementID] = append(dependsOnMap[elementID], parentID)
-			}
-		}
-
-		//Only make the name unique when duplicates are encountered. This allows clients to preserve and propagate the unique name they want to give to their workload
-		if countDuplicates[svc.Name] > 1 {
-			//set appropriate unique service name
-			svc.Name = strings.ToLower(svc.Name)
-			svc.Name += "-" + getRandomAlphabetsOfDigit(5)
-		}
-		eleToSvc[ele.Data.ID] = svc.Name //will be used while adding depends-on
-		pf.Services[svc.Name] = &svc
-		return nil
-	})
-	if err == nil {
-		//add depends-on field
-		for child, parents := range dependsOnMap {
-			childSvc := eleToSvc[child]
-			if childSvc != "" {
-				for _, parent := range parents {
-					if eleToSvc[parent] != "" {
-						pf.Services[childSvc].DependsOn = append(pf.Services[childSvc].DependsOn, eleToSvc[parent])
-					}
-				}
-			}
-		}
-	}
-	return pf, err
+	return pf, nil
 }
 
-func getRandomAlphabetsOfDigit(length int) (s string) {
-	charSet := "abcdedfghijklmnopqrstuvwxyz"
-	for i := 0; i < length; i++ {
-		random := mathrand.Intn(len(charSet))
-		randomChar := charSet[random]
-		s += string(randomChar)
-	}
-	return
-}
-
-// processCytoElementsWithPattern iterates over all the cyto elements, convert each into a patternfile service and exposes a callback to handle that service
-func processCytoElementsWithPattern(eles []cytoscapejs.Element, pf *Pattern, callback func(svc Service, ele cytoscapejs.Element) error) error {
+// processCytoElementsWithPattern requires a named component in each element's scratch._data.
+func processCytoElementsWithPattern(eles []cytoscapejs.Element, callback func(svc component.ComponentDefinition, ele cytoscapejs.Element) error) error {
 	for _, elem := range eles {
-		// Try to create Service object from the elem.scratch's _data field
+		// Try to create component.ComponentDefinition object from the elem.scratch's _data field
 		// if this fails then immediately fail the process and return an error
 		castedScratch, ok := elem.Scratch.(map[string]interface{})
 		if !ok {
@@ -295,29 +260,34 @@ func processCytoElementsWithPattern(eles []cytoscapejs.Element, pf *Pattern, cal
 		}
 
 		// Convert data to JSON for easy serialization
-		svcByt, err := json.Marshal(&data)
+		declarationByt, err := json.Marshal(&data)
 		if err != nil {
-			return fmt.Errorf("failed to serialize service from the metadata in the scratch")
+			return fmt.Errorf("failed to serialize component declaration from the metadata in the scratch")
 		}
 
-		// Unmarshal the JSON into a service
-		svc := Service{
-			Settings: map[string]interface{}{},
-			Traits:   map[string]interface{}{},
+		// Unmarshal the JSON into a component declaration
+		declaration := component.ComponentDefinition{
+			Configuration: map[string]interface{}{},
 		}
 
-		// Add meshmap position
-		svc.Traits["meshmap"] = map[string]interface{}{
-			"position": map[string]float64{
-				"posX": elem.Position.X,
-				"posY": elem.Position.Y,
-			},
+		if err := json.Unmarshal(declarationByt, &declaration); err != nil {
+			return fmt.Errorf("failed to create component declaration from the metadata in the scratch")
 		}
 
-		if err := json.Unmarshal(svcByt, &svc); err != nil {
-			return fmt.Errorf("failed to create service from the metadata in the scratch")
+		// Add position only when the element carries one; Styles may be nil
+		if elem.Position != nil {
+			if declaration.Styles == nil {
+				declaration.Styles = &schemacore.ComponentStyles{}
+			}
+			declaration.Styles.Position = &struct {
+				X float64 `json:"x" yaml:"x"`
+				Y float64 `json:"y" yaml:"y"`
+			}{X: elem.Position.X, Y: elem.Position.Y}
 		}
-		err = callback(svc, elem)
+		if declaration.DisplayName == "" {
+			return fmt.Errorf("cannot save design with empty name")
+		}
+		err = callback(declaration, elem)
 		if err != nil {
 			return err
 		}
@@ -325,43 +295,73 @@ func processCytoElementsWithPattern(eles []cytoscapejs.Element, pf *Pattern, cal
 	return nil
 }
 
-func manifestIsEmpty(manifests []string) bool {
-	for _, m := range manifests {
-		x := strings.TrimSpace(strings.Trim(m, "\n"))
-		if x != "---" && x != "" {
-			return false
-		}
+// DesignNameFromFileName strips archive and file extensions from a filename
+// to derive a clean design name. Returns empty string for empty input.
+func DesignNameFromFileName(fileName string) string {
+	if fileName == "" {
+		return ""
 	}
-	return true
+	if len(fileName) >= len(".tar.gz") &&
+		strings.EqualFold(fileName[len(fileName)-len(".tar.gz"):], ".tar.gz") {
+		return fileName[:len(fileName)-len(".tar.gz")]
+	}
+	return strings.TrimSuffix(fileName, filepath.Ext(fileName))
 }
 
-// Note: If modified, make sure this function always returns a meshkit error
-func NewPatternFileFromK8sManifest(data string, ignoreErrors bool) (Pattern, error) {
-	pattern := Pattern{
-		Name:     "Autogenerated",
-		Services: map[string]*Service{},
+// maxUnmatchedResourcesInError caps how many unmatched resource references
+// are inlined into the all-resources-dropped error, so a large manifest
+// cannot produce an unbounded error message.
+const maxUnmatchedResourcesInError = 5
+
+// k8sResourceRef returns an "apiVersion Kind" identifier for a manifest,
+// for naming unmatched resources in error messages.
+func k8sResourceRef(manifest map[string]interface{}) string {
+	apiVersion, _ := mutils.Cast[string](manifest["apiVersion"])
+	kind, _ := mutils.Cast[string](manifest["kind"])
+	switch {
+	case apiVersion == "" && kind == "":
+		return "unknown resource"
+	case apiVersion == "":
+		return kind
+	default:
+		return apiVersion + " " + kind
+	}
+}
+
+// ErrEmptyK8sManifest distinguishes an empty render from resources the registry could not match.
+var ErrEmptyK8sManifest = ErrParseK8sManifest(fmt.Errorf("kubernetes manifest is empty"))
+
+func NewPatternFileFromK8sManifest(data string, fileName string, ignoreErrors bool, reg *registry.RegistryManager) (pattern.PatternFile, error) {
+	fileName = DesignNameFromFileName(fileName)
+
+	registryCache := &registry.RegistryEntityCache{}
+
+	pattern := pattern.PatternFile{
+		SchemaVersion: schemav1beta3.DesignSchemaVersion,
+		Name:          fileName,
+		Components:    []*component.ComponentDefinition{},
 	}
 
-	manifests := strings.Split(data, "\n---\n")
-	//For `---` separated manifests, even if only one manifest is there followed/preceded by multiple `\n---\n`- the manifest be will be valid
-	//If there is no data present (except \n---\n) , then the yaml will be marked as empty and error will be thrown
-	if manifestIsEmpty(manifests) {
-		return pattern, ErrParseK8sManifest(fmt.Errorf("kubernetes manifest is empty"))
-	}
-	for _, manifestYAML := range manifests {
+	decoder := yaml.NewDecoder(bytes.NewBufferString(data))
+	resourceCount := 0
+	var unmatchedResources []string
+
+	for {
 		manifest := map[string]interface{}{}
-
-		if err := yaml.Unmarshal([]byte(manifestYAML), &manifest); err != nil {
-			if ignoreErrors {
-				continue
+		err := decoder.Decode(manifest)
+		if err != nil {
+			if err == io.EOF {
+				break
 			}
-			return pattern, ErrParseK8sManifest(err)
+			return pattern, ErrParseK8sManifest(fmt.Errorf("kubernetes manifest is invalid: %v", err))
 		}
+
+		// Skip empty manifests
 		if len(manifest) == 0 {
 			continue
 		}
-		// Recursive casting
-		manifest = utils.RecursiveCastMapStringInterfaceToMapStringInterface(manifest)
+
+		manifest = mutils.RecursiveCastMapStringInterfaceToMapStringInterface(manifest)
 		if manifest == nil {
 			if ignoreErrors {
 				continue
@@ -369,180 +369,183 @@ func NewPatternFileFromK8sManifest(data string, ignoreErrors bool) (Pattern, err
 			return pattern, ErrParseK8sManifest(fmt.Errorf("failed to parse manifest into an internal representation"))
 		}
 
-		name, svc, err := createPatternServiceFromK8s(manifest)
-		if err != nil {
-			if ignoreErrors {
-				continue
+		// Process regular manifests or List items immediately
+		kind, _ := mutils.Cast[string](manifest["kind"])
+		if kind == "List" {
+			if items, ok := manifest["items"].([]interface{}); ok {
+				for _, item := range items {
+					if itemMap, ok := item.(map[string]interface{}); ok {
+						resourceCount++
+						declaration, err := createPatternDeclarationFromK8s(itemMap, reg, registryCache)
+						if err != nil {
+							if ignoreErrors {
+								unmatchedResources = append(unmatchedResources, k8sResourceRef(itemMap))
+								continue
+							}
+							return pattern, ErrCreatePatternService(fmt.Errorf("failed to create design service from kubernetes component: %s", err))
+						}
+						pattern.Components = append(pattern.Components, &declaration)
+					}
+				}
 			}
-			return pattern, ErrCreatePatternService(fmt.Errorf("failed to create pattern service from kubernetes component: %s", err))
+			continue
 		}
 
-		pattern.Services[name] = &svc
+		resourceCount++
+		// Process single manifest
+		declaration, err := createPatternDeclarationFromK8s(manifest, reg, registryCache)
+		if err != nil {
+			if ignoreErrors {
+				unmatchedResources = append(unmatchedResources, k8sResourceRef(manifest))
+				continue
+			}
+			return pattern, ErrCreatePatternService(fmt.Errorf("failed to create design service from kubernetes component: %s", err))
+		}
+		pattern.Components = append(pattern.Components, &declaration)
+	}
+
+	if resourceCount == 0 {
+		return pattern, ErrEmptyK8sManifest
+	}
+
+	// A non-empty manifest that produced zero components means every resource
+	// was dropped (e.g. the registry has not finished model registration yet).
+	// Fail loudly and name the unmatched resources instead of returning an
+	// empty design that would be saved as if the import had succeeded.
+	if len(pattern.Components) == 0 {
+		named := unmatchedResources
+		if len(unmatchedResources) > maxUnmatchedResourcesInError {
+			named = append([]string{}, unmatchedResources[:maxUnmatchedResourcesInError]...)
+			named = append(named, fmt.Sprintf("and %d more", len(unmatchedResources)-maxUnmatchedResourcesInError))
+		}
+		return pattern, ErrCreatePatternService(fmt.Errorf("no resources in the manifest matched a registered component: %s", strings.Join(named, ", ")))
 	}
 
 	return pattern, nil
 }
 
-func createPatternServiceFromK8s(manifest map[string]interface{}) (string, Service, error) {
-	apiVersion, _ := manifest["apiVersion"].(string)
-	kind, _ := manifest["kind"].(string)
+func createPatternDeclarationFromK8s(manifest map[string]interface{}, regManager *registry.RegistryManager, registryCache *registry.RegistryEntityCache) (component.ComponentDefinition, error) {
+	// fmt.Printf("%+#v\n", manifest)
+
+	apiVersion, err := mutils.Cast[string](manifest["apiVersion"])
+	if err != nil {
+		return component.ComponentDefinition{}, ErrCreatePatternService(fmt.Errorf("invalid or empty apiVersion in manifest"))
+	}
+
+	kind, err := mutils.Cast[string](manifest["kind"])
+	if err != nil {
+		return component.ComponentDefinition{}, ErrCreatePatternService(fmt.Errorf("invalid or empty kind in manifest"))
+	}
+
 	metadata, _ := manifest["metadata"].(map[string]interface{})
 	name, _ := metadata["name"].(string)
-	namespace, _ := metadata["namespace"].(string)
-	labels, _ := metadata["labels"].(map[string]interface{})
-	annotations, _ := metadata["annotations"].(map[string]interface{})
-	if namespace == "" {
-		namespace = "default"
-	}
-	fmt.Printf("%+#v\n", manifest)
-	// rest will store a map of everything other than the above mentioned fields
+
 	rest := map[string]interface{}{}
+	// rest will store a map of everything other than the above mentioned fields
+
+	// Labels and annotations are stored inside the "component.Coonfiguration" hence not skipped while assiging manifest properties.
 	for k, v := range manifest {
 		// Ignore a few fields
-		if k == "apiVersion" || k == "kind" || k == "metadata" || k == "status" {
+		if k == "apiVersion" || k == "kind" || k == "status" {
 			continue
 		}
 
 		rest[k] = v
 	}
 
-	id := name
-	uid, err := uuid.NewV4()
-	if err == nil {
-		id = uid.String()
-	}
-	if apiVersion == "" || kind == "" {
-		return "", Service{}, ErrCreatePatternService(fmt.Errorf("empty apiVersion or kind in manifest"))
-	}
-	w := GetWorkloadsByK8sAPIVersionKind(apiVersion, kind)
-
-	if len(w) == 0 {
-		return "", Service{}, ErrCreatePatternService(fmt.Errorf("no resources found for APIVersion: %s Kind: %s", apiVersion, kind))
+	componentFilter := regv1beta1.ComponentFilter{
+		Name:       kind,
+		APIVersion: apiVersion,
 	}
 
-	// Setup labels
-	castedLabel := map[string]string{}
-	for k, v := range labels {
-		cv, ok := v.(string)
-		if ok {
-			castedLabel[k] = cv
+	componentList, _, _, _ := regManager.GetEntitiesMemoized(&componentFilter, registryCache)
+
+	if len(componentList) == 0 {
+		return component.ComponentDefinition{}, ErrCreatePatternService(fmt.Errorf("no resources found for APIVersion: %s Kind: %s", apiVersion, kind))
+	}
+
+	// just needs the first entry to grab meshmodel-metadata and other model
+	// requirements. Registry stores v1beta3/component.ComponentDefinition
+	// (the canonical-casing version implementing entity.Entity); pattern
+	// storage is v1beta2 (per v1beta3/design's type graph), so we cast to
+	// v1beta3 here and then write through the v1beta2 declaration.
+	comp, ok := componentList[0].(*componentv1beta3.ComponentDefinition)
+	if !ok {
+		return component.ComponentDefinition{}, ErrCreatePatternService(fmt.Errorf("cannot cast to the component-definition for APIVersion: %s Kind: %s", apiVersion, kind))
+	}
+
+	rest = Format.Prettify(rest, false)
+	uuidV4 := uuid.Must(uuid.NewV4())
+	defaultCapabilities := []capability.Capability{} // only assign empty capabilities for component declarations
+	status := (*component.ComponentDefinitionStatus)(nil)
+	if comp.Status != nil {
+		st := component.ComponentDefinitionStatus(*comp.Status)
+		status = &st
+	}
+	declaration := component.ComponentDefinition{
+		ID:            uuidV4,
+		SchemaVersion: comp.SchemaVersion,
+		Version:       comp.Version,
+		DisplayName:   name,
+		Component: component.Component{
+			Version: comp.Component.Version,
+			Kind:    comp.Component.Kind,
+		},
+		Model:         comp.Model,
+		Configuration: rest,
+		Capabilities:  &defaultCapabilities,
+		Metadata: component.ComponentDefinition_Metadata{
+			Genealogy:             comp.Metadata.Genealogy,
+			IsAnnotation:          comp.Metadata.IsAnnotation,
+			IsNamespaced:          comp.Metadata.IsNamespaced,
+			Published:             comp.Metadata.Published,
+			InstanceDetails:       comp.Metadata.InstanceDetails,
+			ConfigurationUISchema: comp.Metadata.ConfigurationUISchema,
+			AdditionalProperties:  comp.Metadata.AdditionalProperties,
+		},
+		Styles: comp.Styles,
+		Status: status,
+	}
+
+	assignNamespaceForNamespacedScopedComp(&declaration, metadata, &declaration)
+	return declaration, nil
+}
+
+func assignNamespaceForNamespacedScopedComp(declaration *component.ComponentDefinition, metadata map[string]interface{}, compDef *component.ComponentDefinition) *component.ComponentDefinition {
+	if isNamespacedComponent(compDef) {
+		namespace, _ := mutils.Cast[string](metadata["namespace"])
+		if namespace == "" {
+			metadata["namespace"] = "default"
 		}
 	}
 
-	// Setup annotations
-	castedAnnotation := map[string]string{}
-	for k, v := range annotations {
-		cv, ok := v.(string)
-		if ok {
-			castedAnnotation[k] = cv
-		}
-	}
-	rest = k8s.Format.Prettify(rest, false)
-	svc := Service{
-		Name:        name,
-		Type:        w[0].OAMDefinition.Name,
-		APIVersion:  apiVersion,
-		Namespace:   namespace,
-		Model:       "kubernetes",
-		Labels:      castedLabel,
-		Annotations: castedAnnotation,
-		Settings:    rest,
-	}
+	declaration.Configuration["metadata"] = metadata
+	return declaration
+}
 
-	return id, svc, nil
+// Checks whether the component is namespaced scope or not.
+// While determining if an error occurs, the conversion process skips assigning a namespace value. If comp is originally namespaced scope, then k8s automatically assign a "default" namespace.
+func isNamespacedComponent(comp *component.ComponentDefinition) bool {
+	isNamespaced, _ := mutils.Cast[bool](comp.Metadata.AdditionalProperties["isNamespaced"])
+	return isNamespaced
 }
 
 // getCytoscapeElementID returns the element id for a given service
-func getCytoscapeElementID(name string, svc *Service) string {
-	mpi, ok := svc.Traits["meshmap"] // check if service has meshmap as trait
-	if !ok {
-		return name // Assuming that the service names are unique
-	}
-
-	mpStrInterface, ok := mpi.(map[string]interface{})
-	if !ok {
-		logrus.Debugf("failed to cast meshmap trait (MPI): %+#v", mpi)
-		return name // Assuming that the service names are unique
-	}
-
-	mpID, ok := mpStrInterface["id"].(string)
-	if !ok {
-		logrus.Debugf("Meshmap id not present in Meshmap interface")
-		return name // Assuming that the service names are unique
-	}
-
-	return mpID
+func getCytoscapeElementID(name string, component *component.ComponentDefinition, log logger.Handler) string {
+	return component.ID.String()
 }
 
-func getCytoscapeJSPosition(svc *Service) (cytoscapejs.Position, error) {
-	pos := cytoscapejs.Position{}
+func getCytoscapeJSPosition(component *component.ComponentDefinition, log logger.Handler) (cytoscapejs.Position, error) {
 
-	// Check if the service has "meshmap" as a trait
-	mpi, ok := svc.Traits["meshmap"]
+	x, y := component.Styles.Position.X, component.Styles.Position.Y
 
-	if !ok {
-		randX, err := rand.Int(rand.Reader, big.NewInt(100))
-		if err != nil {
-			return pos, err
-		}
-		randY, err := rand.Int(rand.Reader, big.NewInt(100))
-		if err != nil {
-			return pos, err
-		}
+	X := float64(x)
+	Y := float64(y)
 
-		pos := cytoscapejs.Position{}
-		pos.X, _ = big.NewFloat(0).SetInt(randX).Float64()
-		pos.Y, _ = big.NewFloat(0).SetInt(randY).Float64()
-
-		return pos, nil
-	}
-
-	mpStrInterface, ok := mpi.(map[string]interface{})
-	if !ok {
-		logrus.Debugf("failed to cast meshmap trait (MPI): %+#v", mpi)
-		return pos, nil
-	}
-
-	posInterface, ok := mpStrInterface["position"]
-	if !ok {
-		logrus.Debugf("failed to cast meshmap trait (posInterface): %+#v", mpStrInterface)
-		return pos, nil
-	}
-
-	posMap, ok := posInterface.(map[string]interface{})
-	if !ok {
-		logrus.Debugf("failed to cast meshmap trait (posMap): %+#v", posInterface)
-		return pos, nil
-	}
-
-	pos.X, ok = posMap["posX"].(float64)
-	if !ok {
-		logrus.Debugf("failed to cast meshmap trait (posMap): %T\n", posMap["posX"])
-
-		// Attempt to cast as int
-		intX, ok := posMap["posX"].(int)
-		if !ok {
-			logrus.Debugf("failed to cast meshmap trait (posMap): %T\n", posMap["posX"])
-		}
-
-		pos.X = float64(intX)
-	}
-	pos.Y, ok = posMap["posY"].(float64)
-	if !ok {
-		logrus.Debugf("failed to cast meshmap trait (posMap): %T\n", posMap["posY"])
-
-		// Attempt to cast as int
-		intY, ok := posMap["posY"].(int)
-		if !ok {
-			logrus.Debugf("failed to cast meshmap trait (posMap): %T\n", posMap["posY"])
-		}
-
-		pos.Y = float64(intY)
+	pos := cytoscapejs.Position{
+		X: X,
+		Y: Y,
 	}
 
 	return pos, nil
-}
-
-func init() {
-	mathrand.Seed(time.Now().Unix())
 }

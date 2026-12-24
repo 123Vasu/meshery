@@ -3,10 +3,17 @@
 package model
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strconv"
 )
+
+type AdapterStatusInput struct {
+	TargetStatus Status `json:"targetStatus"`
+	TargetPort   string `json:"targetPort"`
+	Adapter      string `json:"adapter"`
+}
 
 type AddonList struct {
 	Name  string `json:"name"`
@@ -14,93 +21,76 @@ type AddonList struct {
 }
 
 type AddonStatusInput struct {
-	Selector     *MeshType `json:"selector"`
+	Selector     *MeshType `json:"selector,omitempty"`
 	K8scontextID string    `json:"k8scontextID"`
 	TargetStatus Status    `json:"targetStatus"`
 }
 
-type ApplicationPage struct {
-	Page         int                  `json:"page"`
-	PageSize     int                  `json:"page_size"`
-	TotalCount   int                  `json:"total_count"`
-	Applications []*ApplicationResult `json:"applications"`
-}
-
-type ApplicationResult struct {
-	ID              string      `json:"id"`
-	Name            string      `json:"name"`
-	ApplicationFile string      `json:"application_file"`
-	Type            *NullString `json:"type"`
-	UserID          string      `json:"user_id"`
-	Location        *Location   `json:"location"`
-	CreatedAt       *string     `json:"created_at"`
-	UpdatedAt       *string     `json:"updated_at"`
-}
-
 type CatalogFilter struct {
-	ID          string                 `json:"id"`
-	Name        string                 `json:"name"`
-	FilterFile  string                 `json:"filter_file"`
-	UserID      string                 `json:"user_id"`
-	Location    *Location              `json:"location"`
-	Visibility  string                 `json:"visibility"`
-	CatalogData map[string]interface{} `json:"catalog_data"`
-	CreatedAt   *string                `json:"created_at"`
-	UpdatedAt   *string                `json:"updated_at"`
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	FilterFile     string         `json:"filter_file"`
+	Owner          string         `json:"owner"`
+	Location       *Location      `json:"location"`
+	FilterResource string         `json:"filter_resource"`
+	Visibility     string         `json:"visibility"`
+	CatalogData    map[string]any `json:"catalog_data,omitempty"`
+	CreatedAt      *string        `json:"created_at,omitempty"`
+	UpdatedAt      *string        `json:"updated_at,omitempty"`
 }
 
 type CatalogPattern struct {
-	ID          string                 `json:"id"`
-	Name        string                 `json:"name"`
-	UserID      string                 `json:"user_id"`
-	PatternFile string                 `json:"pattern_file"`
-	Location    *Location              `json:"location"`
-	Visibility  string                 `json:"visibility"`
-	CatalogData map[string]interface{} `json:"catalog_data"`
-	CreatedAt   *string                `json:"created_at"`
-	UpdatedAt   *string                `json:"updated_at"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Owner       string         `json:"owner"`
+	PatternFile string         `json:"pattern_file"`
+	Location    *Location      `json:"location"`
+	Visibility  string         `json:"visibility"`
+	CatalogData map[string]any `json:"catalog_data,omitempty"`
+	CreatedAt   *string        `json:"created_at,omitempty"`
+	UpdatedAt   *string        `json:"updated_at,omitempty"`
 }
 
 type CatalogSelector struct {
-	Search string `json:"search"`
-	Order  string `json:"order"`
-}
-
-type ClusterResources struct {
-	Resources []*Resource `json:"resources"`
-}
-
-type ConfigurationPage struct {
-	Applications *ApplicationPage   `json:"applications"`
-	Patterns     *PatternPageResult `json:"patterns"`
-	Filters      *FilterPage        `json:"filters"`
+	Page        string    `json:"page"`
+	Pagesize    string    `json:"pagesize"`
+	Search      string    `json:"search"`
+	Order       string    `json:"order"`
+	Metrics     *string   `json:"metrics,omitempty"`
+	Populate    []*string `json:"populate,omitempty"`
+	Class       []*string `json:"class,omitempty"`
+	Technology  []*string `json:"technology,omitempty"`
+	PatternType []*string `json:"patternType,omitempty"`
+	Userid      []*string `json:"userid,omitempty"`
+	OrgID       []*string `json:"orgID,omitempty"`
+	WorkspaceID []*string `json:"workspaceID,omitempty"`
 }
 
 type Container struct {
 	ControlPlaneMemberName string           `json:"controlPlaneMemberName"`
 	ContainerName          string           `json:"containerName"`
 	Image                  string           `json:"image"`
-	Status                 *ContainerStatus `json:"status"`
-	Ports                  []*ContainerPort `json:"ports"`
-	Resources              interface{}      `json:"resources"`
+	Status                 *ContainerStatus `json:"status,omitempty"`
+	Ports                  []*ContainerPort `json:"ports,omitempty"`
+	Resources              any              `json:"resources,omitempty"`
 }
 
 type ContainerPort struct {
-	Name          *string `json:"name"`
+	Name          *string `json:"name,omitempty"`
 	ContainerPort int     `json:"containerPort"`
 	Protocol      string  `json:"protocol"`
 }
 
 type ContainerStatus struct {
-	ContainerStatusName string      `json:"containerStatusName"`
-	Image               string      `json:"image"`
-	State               interface{} `json:"state"`
-	LastState           interface{} `json:"lastState"`
-	Ready               bool        `json:"ready"`
-	RestartCount        interface{} `json:"restartCount"`
-	Started             bool        `json:"started"`
-	ImageID             interface{} `json:"imageID"`
-	ContainerID         interface{} `json:"containerID"`
+	ContainerStatusName string `json:"containerStatusName"`
+	Image               string `json:"image"`
+	State               any    `json:"state,omitempty"`
+	LastState           any    `json:"lastState,omitempty"`
+	Ready               bool   `json:"ready"`
+	RestartCount        any    `json:"restartCount,omitempty"`
+	Started             bool   `json:"started"`
+	ImageID             any    `json:"imageID,omitempty"`
+	ContainerID         any    `json:"containerID,omitempty"`
 }
 
 type ControlPlane struct {
@@ -113,7 +103,7 @@ type ControlPlaneMember struct {
 	Component  string       `json:"component"`
 	Version    string       `json:"version"`
 	Namespace  string       `json:"namespace"`
-	DataPlanes []*Container `json:"data_planes"`
+	DataPlanes []*Container `json:"data_planes,omitempty"`
 }
 
 type DataPlane struct {
@@ -126,38 +116,19 @@ type Error struct {
 	Description string `json:"description"`
 }
 
-type FilterPage struct {
-	Page       int             `json:"page"`
-	PageSize   int             `json:"page_size"`
-	TotalCount int             `json:"total_count"`
-	Filters    []*FilterResult `json:"filters"`
-}
-
-type FilterResult struct {
-	ID          string                 `json:"id"`
-	Name        string                 `json:"name"`
-	FilterFile  string                 `json:"filter_file"`
-	UserID      string                 `json:"user_id"`
-	Location    *Location              `json:"location"`
-	Visibility  string                 `json:"visibility"`
-	CatalogData map[string]interface{} `json:"catalog_data"`
-	CreatedAt   *string                `json:"created_at"`
-	UpdatedAt   *string                `json:"updated_at"`
-}
-
 type K8sContext struct {
-	ID                 string                 `json:"id"`
-	Name               string                 `json:"name"`
-	Auth               map[string]interface{} `json:"auth"`
-	Cluster            map[string]interface{} `json:"cluster"`
-	Server             string                 `json:"server"`
-	Owner              string                 `json:"owner"`
-	CreatedBy          string                 `json:"created_by"`
-	MesheryInstanceID  string                 `json:"meshery_instance_id"`
-	KubernetesServerID string                 `json:"kubernetes_server_id"`
-	DeploymentType     string                 `json:"deployment_type"`
-	UpdatedAt          string                 `json:"updated_at"`
-	CreatedAt          string                 `json:"created_at"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Server             string `json:"server"`
+	Owner              string `json:"owner"`
+	CreatedBy          string `json:"createdBy"`
+	MesheryInstanceID  string `json:"mesheryInstanceId"`
+	KubernetesServerID string `json:"kubernetesServerId"`
+	DeploymentType     string `json:"deploymentType"`
+	Version            string `json:"version"`
+	UpdatedAt          string `json:"updatedAt"`
+	CreatedAt          string `json:"createdAt"`
+	ConnectionID       string `json:"connectionId"`
 }
 
 type K8sContextsPage struct {
@@ -166,15 +137,15 @@ type K8sContextsPage struct {
 }
 
 type KctlDescribeDetails struct {
-	Describe *string `json:"describe"`
-	Ctxid    *string `json:"ctxid"`
+	Describe *string `json:"describe,omitempty"`
+	Ctxid    *string `json:"ctxid,omitempty"`
 }
 
 type Location struct {
-	Branch *string `json:"branch"`
-	Host   *string `json:"host"`
-	Path   *string `json:"path"`
-	Type   *string `json:"type"`
+	Branch *string `json:"branch,omitempty"`
+	Host   *string `json:"host,omitempty"`
+	Path   *string `json:"path,omitempty"`
+	Type   *string `json:"type,omitempty"`
 }
 
 type MeshModelComponent struct {
@@ -188,8 +159,8 @@ type MeshModelRelationship struct {
 }
 
 type MeshModelSummary struct {
-	Components    []*MeshModelComponent    `json:"components"`
-	Relationships []*MeshModelRelationship `json:"relationships"`
+	Components    []*MeshModelComponent    `json:"components,omitempty"`
+	Relationships []*MeshModelRelationship `json:"relationships,omitempty"`
 }
 
 type MeshModelSummarySelector struct {
@@ -197,30 +168,34 @@ type MeshModelSummarySelector struct {
 }
 
 type MeshSyncEvent struct {
-	Type      string      `json:"type"`
-	Object    interface{} `json:"object"`
-	ContextID string      `json:"contextId"`
+	Type         string `json:"type"`
+	Object       any    `json:"object"`
+	ConnectionID string `json:"connectionID"`
 }
 
 type MesheryControllersStatusListItem struct {
-	ContextID  string                  `json:"contextId"`
-	Controller MesheryController       `json:"controller"`
-	Status     MesheryControllerStatus `json:"status"`
+	ConnectionID string                  `json:"connectionID"`
+	Controller   MesheryController       `json:"controller"`
+	Status       MesheryControllerStatus `json:"status"`
+	Version      string                  `json:"version"`
 }
 
 type MesheryResult struct {
-	MesheryID          *string                `json:"meshery_id"`
-	Name               *string                `json:"name"`
-	Mesh               *string                `json:"mesh"`
-	PerformanceProfile *string                `json:"performance_profile"`
-	TestID             *string                `json:"test_id"`
-	RunnerResults      map[string]interface{} `json:"runner_results"`
-	ServerMetrics      *string                `json:"server_metrics"`
-	ServerBoardConfig  *string                `json:"server_board_config"`
-	TestStartTime      *string                `json:"test_start_time"`
-	UserID             *string                `json:"user_id"`
-	UpdatedAt          *string                `json:"updated_at"`
-	CreatedAt          *string                `json:"created_at"`
+	MesheryID          *string        `json:"meshery_id,omitempty"`
+	Name               *string        `json:"name,omitempty"`
+	Mesh               *string        `json:"mesh,omitempty"`
+	PerformanceProfile *string        `json:"performance_profile,omitempty"`
+	TestID             *string        `json:"test_id,omitempty"`
+	RunnerResults      map[string]any `json:"runner_results,omitempty"`
+	ServerMetrics      *string        `json:"server_metrics,omitempty"`
+	ServerBoardConfig  *string        `json:"server_board_config,omitempty"`
+	TestStartTime      *string        `json:"test_start_time,omitempty"`
+	Owner              *string        `json:"owner,omitempty"`
+	UpdatedAt          *string        `json:"updated_at,omitempty"`
+	CreatedAt          *string        `json:"created_at,omitempty"`
+}
+
+type Mutation struct {
 }
 
 type NameSpace struct {
@@ -232,34 +207,12 @@ type NullString struct {
 	Valid  bool   `json:"Valid"`
 }
 
-type OAMCapability struct {
-	OamDefinition interface{} `json:"oam_definition"`
-	ID            *string     `json:"id"`
-	OamRefSchema  *string     `json:"oam_ref_schema"`
-	Host          *string     `json:"host"`
-	Restricted    *bool       `json:"restricted"`
-	Metadata      interface{} `json:"metadata"`
-}
-
 type OperatorControllerStatus struct {
-	Name      string `json:"name"`
-	Version   string `json:"version"`
-	Status    Status `json:"status"`
-	Error     *Error `json:"error"`
-	ContextID string `json:"contextID"`
-}
-
-type OperatorControllerStatusPerK8sContext struct {
-	ContextID                string                    `json:"contextID"`
-	OperatorControllerStatus *OperatorControllerStatus `json:"OperatorControllerStatus"`
-}
-
-type OperatorStatus struct {
-	Status      Status                      `json:"status"`
-	Version     string                      `json:"version"`
-	Controllers []*OperatorControllerStatus `json:"controllers"`
-	Error       *Error                      `json:"error"`
-	ContextID   string                      `json:"contextID"`
+	Name         string `json:"name"`
+	Version      string `json:"version"`
+	Status       Status `json:"status"`
+	Error        *Error `json:"error,omitempty"`
+	ConnectionID string `json:"connectionID"`
 }
 
 type OperatorStatusInput struct {
@@ -267,74 +220,77 @@ type OperatorStatusInput struct {
 	ContextID    string `json:"contextID"`
 }
 
-type OperatorStatusPerK8sContext struct {
-	ContextID      string          `json:"contextID"`
-	OperatorStatus *OperatorStatus `json:"operatorStatus"`
-}
-
 type PageFilter struct {
-	Page         string  `json:"page"`
-	PageSize     string  `json:"pageSize"`
-	Order        *string `json:"order"`
-	Search       *string `json:"search"`
-	From         *string `json:"from"`
-	To           *string `json:"to"`
-	UpdatedAfter *string `json:"updated_after"`
+	Page         string    `json:"page"`
+	PageSize     string    `json:"pageSize"`
+	Order        *string   `json:"order,omitempty"`
+	Search       *string   `json:"search,omitempty"`
+	From         *string   `json:"from,omitempty"`
+	To           *string   `json:"to,omitempty"`
+	UpdatedAfter *string   `json:"updated_after,omitempty"`
+	Visibility   []string  `json:"visibility,omitempty"`
+	Metrics      *string   `json:"metrics,omitempty"`
+	Populate     []*string `json:"populate,omitempty"`
 }
 
 type PatternPageResult struct {
 	Page       int              `json:"page"`
 	PageSize   int              `json:"page_size"`
 	TotalCount int              `json:"total_count"`
-	Patterns   []*PatternResult `json:"patterns"`
+	Patterns   []*PatternResult `json:"patterns,omitempty"`
 }
 
 type PatternResult struct {
-	ID          string                 `json:"id"`
-	Name        string                 `json:"name"`
-	UserID      string                 `json:"user_id"`
-	Location    *Location              `json:"location"`
-	PatternFile string                 `json:"pattern_file"`
-	Visibility  string                 `json:"visibility"`
-	CatalogData map[string]interface{} `json:"catalog_data"`
-	CanSupport  bool                   `json:"canSupport"`
-	Errmsg      *string                `json:"errmsg"`
-	CreatedAt   *string                `json:"created_at"`
-	UpdatedAt   *string                `json:"updated_at"`
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Owner       string         `json:"owner"`
+	Location    *Location      `json:"location"`
+	PatternFile string         `json:"pattern_file"`
+	Visibility  string         `json:"visibility"`
+	CatalogData map[string]any `json:"catalog_data,omitempty"`
+	CanSupport  bool           `json:"canSupport"`
+	Errmsg      *string        `json:"errmsg,omitempty"`
+	CreatedAt   *string        `json:"created_at,omitempty"`
+	UpdatedAt   *string        `json:"updated_at,omitempty"`
+	Type        *NullString    `json:"type,omitempty"`
 }
 
 type PerfPageProfiles struct {
 	Page       int            `json:"page"`
 	PageSize   int            `json:"page_size"`
 	TotalCount int            `json:"total_count"`
-	Profiles   []*PerfProfile `json:"profiles"`
+	Profiles   []*PerfProfile `json:"profiles,omitempty"`
 }
 
 type PerfPageResult struct {
 	Page       int              `json:"page"`
 	PageSize   int              `json:"page_size"`
 	TotalCount int              `json:"total_count"`
-	Results    []*MesheryResult `json:"results"`
+	Results    []*MesheryResult `json:"results,omitempty"`
 }
 
 type PerfProfile struct {
-	ConcurrentRequest int       `json:"concurrent_request"`
-	CreatedAt         *string   `json:"created_at"`
-	Duration          string    `json:"duration"`
-	Endpoints         []*string `json:"endpoints"`
-	ID                string    `json:"id"`
-	LastRun           *string   `json:"last_run"`
-	LoadGenerators    []*string `json:"load_generators"`
-	Name              *string   `json:"name"`
-	QPS               *int      `json:"qps"`
-	TotalResults      *int      `json:"total_results"`
-	UpdatedAt         *string   `json:"updated_at"`
-	UserID            string    `json:"user_id"`
-	RequestHeaders    *string   `json:"request_headers"`
-	RequestCookies    *string   `json:"request_cookies"`
-	RequestBody       *string   `json:"request_body"`
-	ContentType       *string   `json:"content_type"`
-	ServiceMesh       *string   `json:"service_mesh"`
+	ConcurrentRequest int            `json:"concurrent_request"`
+	CreatedAt         *string        `json:"created_at,omitempty"`
+	Duration          string         `json:"duration"`
+	Endpoints         []*string      `json:"endpoints,omitempty"`
+	ID                string         `json:"id"`
+	LastRun           *string        `json:"last_run,omitempty"`
+	LoadGenerators    []*string      `json:"load_generators,omitempty"`
+	Name              *string        `json:"name,omitempty"`
+	QPS               *int           `json:"qps,omitempty"`
+	TotalResults      *int           `json:"total_results,omitempty"`
+	UpdatedAt         *string        `json:"updated_at,omitempty"`
+	Owner             string         `json:"owner"`
+	RequestHeaders    *string        `json:"request_headers,omitempty"`
+	RequestCookies    *string        `json:"request_cookies,omitempty"`
+	RequestBody       *string        `json:"request_body,omitempty"`
+	ContentType       *string        `json:"content_type,omitempty"`
+	ServiceMesh       *string        `json:"service_mesh,omitempty"`
+	Metadata          map[string]any `json:"metadata,omitempty"`
+}
+
+type Query struct {
 }
 
 type ReSyncActions struct {
@@ -343,20 +299,72 @@ type ReSyncActions struct {
 	HardReset string `json:"hardReset"`
 }
 
-type Resource struct {
-	Kind  string `json:"kind"`
-	Count int    `json:"count"`
-}
-
 type ServiceMeshFilter struct {
-	Type          *MeshType `json:"type"`
-	K8sClusterIDs []string  `json:"k8sClusterIDs"`
+	Type          *MeshType `json:"type,omitempty"`
+	K8sClusterIDs []string  `json:"k8sClusterIDs,omitempty"`
 }
 
 type TelemetryComp struct {
 	Name   string `json:"name"`
 	Spec   string `json:"spec"`
 	Status string `json:"status"`
+}
+
+type MeshSyncEventType string
+
+const (
+	MeshSyncEventTypeAdded    MeshSyncEventType = "ADDED"
+	MeshSyncEventTypeModified MeshSyncEventType = "MODIFIED"
+	MeshSyncEventTypeDeleted  MeshSyncEventType = "DELETED"
+)
+
+var AllMeshSyncEventType = []MeshSyncEventType{
+	MeshSyncEventTypeAdded,
+	MeshSyncEventTypeModified,
+	MeshSyncEventTypeDeleted,
+}
+
+func (e MeshSyncEventType) IsValid() bool {
+	switch e {
+	case MeshSyncEventTypeAdded, MeshSyncEventTypeModified, MeshSyncEventTypeDeleted:
+		return true
+	}
+	return false
+}
+
+func (e MeshSyncEventType) String() string {
+	return string(e)
+}
+
+func (e *MeshSyncEventType) UnmarshalGQL(v any) error {
+	str, ok := v.(string)
+	if !ok {
+		return fmt.Errorf("enums must be strings")
+	}
+
+	*e = MeshSyncEventType(str)
+	if !e.IsValid() {
+		return fmt.Errorf("%s is not a valid MeshSyncEventType", str)
+	}
+	return nil
+}
+
+func (e MeshSyncEventType) MarshalGQL(w io.Writer) {
+	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *MeshSyncEventType) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e MeshSyncEventType) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
 }
 
 type MeshType string
@@ -409,7 +417,7 @@ func (e MeshType) String() string {
 	return string(e)
 }
 
-func (e *MeshType) UnmarshalGQL(v interface{}) error {
+func (e *MeshType) UnmarshalGQL(v any) error {
 	str, ok := v.(string)
 	if !ok {
 		return fmt.Errorf("enums must be strings")
@@ -424,6 +432,20 @@ func (e *MeshType) UnmarshalGQL(v interface{}) error {
 
 func (e MeshType) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *MeshType) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e MeshType) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
 }
 
 type MesheryController string
@@ -452,7 +474,7 @@ func (e MesheryController) String() string {
 	return string(e)
 }
 
-func (e *MesheryController) UnmarshalGQL(v interface{}) error {
+func (e *MesheryController) UnmarshalGQL(v any) error {
 	str, ok := v.(string)
 	if !ok {
 		return fmt.Errorf("enums must be strings")
@@ -469,6 +491,20 @@ func (e MesheryController) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
 }
 
+func (e *MesheryController) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e MesheryController) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
+}
+
 type MesheryControllerStatus string
 
 const (
@@ -476,6 +512,10 @@ const (
 	MesheryControllerStatusNotdeployed MesheryControllerStatus = "NOTDEPLOYED"
 	MesheryControllerStatusDeploying   MesheryControllerStatus = "DEPLOYING"
 	MesheryControllerStatusUnkown      MesheryControllerStatus = "UNKOWN"
+	MesheryControllerStatusUndeployed  MesheryControllerStatus = "UNDEPLOYED"
+	MesheryControllerStatusEnabled     MesheryControllerStatus = "ENABLED"
+	MesheryControllerStatusRunning     MesheryControllerStatus = "RUNNING"
+	MesheryControllerStatusConnected   MesheryControllerStatus = "CONNECTED"
 )
 
 var AllMesheryControllerStatus = []MesheryControllerStatus{
@@ -483,11 +523,15 @@ var AllMesheryControllerStatus = []MesheryControllerStatus{
 	MesheryControllerStatusNotdeployed,
 	MesheryControllerStatusDeploying,
 	MesheryControllerStatusUnkown,
+	MesheryControllerStatusUndeployed,
+	MesheryControllerStatusEnabled,
+	MesheryControllerStatusRunning,
+	MesheryControllerStatusConnected,
 }
 
 func (e MesheryControllerStatus) IsValid() bool {
 	switch e {
-	case MesheryControllerStatusDeployed, MesheryControllerStatusNotdeployed, MesheryControllerStatusDeploying, MesheryControllerStatusUnkown:
+	case MesheryControllerStatusDeployed, MesheryControllerStatusNotdeployed, MesheryControllerStatusDeploying, MesheryControllerStatusUnkown, MesheryControllerStatusUndeployed, MesheryControllerStatusEnabled, MesheryControllerStatusRunning, MesheryControllerStatusConnected:
 		return true
 	}
 	return false
@@ -497,7 +541,7 @@ func (e MesheryControllerStatus) String() string {
 	return string(e)
 }
 
-func (e *MesheryControllerStatus) UnmarshalGQL(v interface{}) error {
+func (e *MesheryControllerStatus) UnmarshalGQL(v any) error {
 	str, ok := v.(string)
 	if !ok {
 		return fmt.Errorf("enums must be strings")
@@ -512,6 +556,20 @@ func (e *MesheryControllerStatus) UnmarshalGQL(v interface{}) error {
 
 func (e MesheryControllerStatus) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *MesheryControllerStatus) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e MesheryControllerStatus) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
 }
 
 type Status string
@@ -544,7 +602,7 @@ func (e Status) String() string {
 	return string(e)
 }
 
-func (e *Status) UnmarshalGQL(v interface{}) error {
+func (e *Status) UnmarshalGQL(v any) error {
 	str, ok := v.(string)
 	if !ok {
 		return fmt.Errorf("enums must be strings")
@@ -559,4 +617,18 @@ func (e *Status) UnmarshalGQL(v interface{}) error {
 
 func (e Status) MarshalGQL(w io.Writer) {
 	fmt.Fprint(w, strconv.Quote(e.String()))
+}
+
+func (e *Status) UnmarshalJSON(b []byte) error {
+	s, err := strconv.Unquote(string(b))
+	if err != nil {
+		return err
+	}
+	return e.UnmarshalGQL(s)
+}
+
+func (e Status) MarshalJSON() ([]byte, error) {
+	var buf bytes.Buffer
+	e.MarshalGQL(&buf)
+	return buf.Bytes(), nil
 }

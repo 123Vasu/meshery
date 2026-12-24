@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,17 +17,30 @@ package root
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"strings"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/app"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/experimental"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/mesh"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/pattern"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/perf"
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/system"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
-	log "github.com/sirupsen/logrus"
+	mesheryctlflags "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/flags"
+	mesheryctllogger "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/logger"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/adapter"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/components"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/connections"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/design"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/environments"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/experimental"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/filter"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/model"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/organizations"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/perf"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/registry"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/relationships"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/system"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/workspaces"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
+	meshkiterrors "github.com/meshery/meshkit/errors"
+	logrus "github.com/sirupsen/logrus"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -46,18 +59,25 @@ var (
 var RootCmd = &cobra.Command{
 	Use:   "mesheryctl",
 	Short: "Meshery Command Line tool",
-	Long:  `Meshery is the service mesh management plane, providing lifecycle, performance, and configuration management of service meshes and their workloads.`,
+	Long: `As a self-service engineering platform, Meshery enables collaborative design and operation of cloud native infrastructure.
+Find more information at: https://docs.meshery.io/reference/mesheryctl#command-reference`,
 	Example: `
-// Base command
+// Base command:
 mesheryctl
 
-// Display help about command/subcommand
+// Display help about command/subcommand:
 mesheryctl --help
 mesheryctl system start --help
 
-// For viewing verbose output
-mesheryctl -v [or] --verbose
-	`,
+// For viewing verbose output:
+mesheryctl --verbose
+`,
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		// Initialize a validator and add it to the command context
+		// This allows us to use the same validator instance across all subcommands and avoid initializing multiple instances of the validator
+		mesheryctlflags.InitValidators(cmd)
+		return checkExplicitConfig(cmd)
+	},
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if len(args) == 0 {
 			return cmd.Help()
@@ -75,11 +95,34 @@ mesheryctl -v [or] --verbose
 // This is called by main.main(). It only needs to happen once to the RootCmd.
 func Execute() error {
 	//log formatter for improved UX
-	utils.SetupLogrusFormatter()
 	// Removing printing command usage on error
 	RootCmd.SilenceUsage = true
 	err := RootCmd.Execute()
+	logErrorCode(err)
 	return err
+}
+
+// logErrorCode prints the MeshKit error code of a failed command beneath the
+// "Error: <message>" line cobra has already printed for it.
+//
+// A MeshKit error's message already carries its probable cause and suggested
+// remediation, so cobra's line renders those; the code is the only structured
+// field it drops. The mesheryctl terminal log formatter drops it too, so
+// utils.Log.Error(err) would only repeat the message. Printing just the code
+// keeps the error rendered exactly once and leaves cobra's output, including
+// its usage hint for unknown commands, unchanged. Errors that are not MeshKit
+// errors carry no code and print nothing further.
+func logErrorCode(err error) {
+	if err == nil || utils.Log == nil {
+		return
+	}
+
+	code := meshkiterrors.GetCode(err)
+	if code == "" || code == strings.Join(meshkiterrors.NoneString, "") {
+		return
+	}
+
+	utils.Log.Errorf("Error code: %s", code)
 }
 
 func init() {
@@ -88,7 +131,6 @@ func init() {
 		log.Fatal(err)
 	}
 
-	cobra.OnInitialize(setVerbose)
 	cobra.OnInitialize(setupLogger)
 	cobra.OnInitialize(initConfig)
 
@@ -104,14 +146,49 @@ func init() {
 		completionCmd,
 		versionCmd,
 		system.SystemCmd,
-		pattern.PatternCmd,
+		design.DesignCmd,
 		perf.PerfCmd,
-		mesh.MeshCmd,
-		app.AppCmd,
+		adapter.AdapterCmd,
 		experimental.ExpCmd,
+		filter.FilterCmd,
+		registry.RegistryCmd,
+		components.ComponentCmd,
+		model.ModelCmd,
+		environments.EnvironmentCmd,
+		connections.ConnectionsCmd,
+		organizations.OrgCmd,
+		relationships.RelationshipCmd,
+		workspaces.WorkSpaceCmd,
 	}
 
 	RootCmd.AddCommand(availableSubcommands...)
+	RootCmd.SetHelpCommand(newHelpCommand())
+	checkConfigInOwnHooks(RootCmd)
+}
+
+func newHelpCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "help [command]",
+		Short: "Show help for any command",
+		Long:  "Show help for any command.",
+		RunE: func(c *cobra.Command, args []string) error {
+			cmd, rest, err := c.Root().Find(args)
+			if err != nil {
+				// The same unknown command error, with suggestions, that
+				// mesheryctl <unknown> returns.
+				return err
+			}
+			// A word left over after a command with subcommands names a
+			// subcommand that does not exist, such as "model lst". Leaf
+			// commands, such as completion, take positional arguments.
+			if cmd.HasSubCommands() && len(rest) > 0 {
+				return fmt.Errorf("unknown command %q for %q", rest[0], cmd.CommandPath())
+			}
+			cmd.InitDefaultHelpFlag()
+			cmd.HelpFunc()(cmd, args)
+			return nil
+		},
+	}
 }
 
 func TreePath() *cobra.Command {
@@ -125,73 +202,140 @@ func initConfig() {
 	utils.SetKubeConfig()
 	// Allow user to override config file with use of --config global flag
 	if cfgFile != utils.DefaultConfigPath {
-		// Use config file from the flag.
+		// Use config file from the flag. checkExplicitConfig, run before the
+		// command, rejects a path that is not a file.
 		viper.SetConfigFile(cfgFile)
 		// Otherwise, use the default `config.yaml` config file
 	} else {
 		stat, err := os.Stat(utils.DefaultConfigPath)
-		if !os.IsNotExist(err) && stat.Size() == 0 {
-			log.Println("Empty meshconfig. Please populate it before running a command")
+		createDefaultConfig := false
+
+		switch {
+		case os.IsNotExist(err):
+			utils.Log.Info("Missing Meshery config file.")
+			createDefaultConfig = true
+
+		case err == nil && stat.Size() == 0:
+			utils.Log.Info("Empty meshconfig. Please populate it before running a command")
+			createDefaultConfig = true
+
+		case err != nil:
+			utils.Log.Infof("Cannot access Meshery config file. Please check permissions. Error: %v", err)
+			return
 		}
-		if os.IsNotExist(err) {
-			log.Printf("Missing Meshery config file.")
+
+		// Only create + mutate config when needed
+		if createDefaultConfig {
+			if err := os.MkdirAll(utils.MesheryFolder, 0o775); err != nil {
+				utils.Log.Fatal(err)
+			}
+
+			if err := utils.CreateConfigFile(); err != nil {
+				utils.Log.Fatal(err)
+			}
+
+			if err := config.AddTokenToConfig(utils.TemplateToken, utils.DefaultConfigPath); err != nil {
+				utils.Log.Fatal(err)
+			}
+
+			if err := config.AddContextToConfig("local", utils.TemplateContext, utils.DefaultConfigPath, true, false); err != nil {
+				utils.Log.Fatal(err)
+			}
+
+			utils.Log.Infof("Default config file created at %s", utils.DefaultConfigPath)
 		}
-
-		// Create a default meshconfig in each of the above two scenarios.
-		if os.IsNotExist(err) || (!os.IsNotExist(err) && stat.Size() == 0) {
-			// Check for Meshery existence and permission of application folder
-			if _, err := os.Stat(utils.MesheryFolder); err != nil {
-				if os.IsNotExist(err) {
-					err = os.MkdirAll(utils.MesheryFolder, 0775)
-					if err != nil {
-						log.Fatal(err)
-					}
-				}
-			}
-
-			// Create config file if not present in meshery folder
-			err = utils.CreateConfigFile()
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			// Add Token to context file
-			err = config.AddTokenToConfig(utils.TemplateToken, utils.DefaultConfigPath)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			// Add Context to context file
-			err = config.AddContextToConfig("local", utils.TemplateContext, utils.DefaultConfigPath, true, false)
-			if err != nil {
-				log.Fatal(err)
-			}
-
-			log.Println(
-				fmt.Sprintf("Default config file created at %s",
-					utils.DefaultConfigPath,
-				))
-		}
-		viper.SetConfigFile(utils.DefaultConfigPath)
 	}
+
+	viper.SetConfigFile(cfgFile)
 
 	viper.AutomaticEnv() // read in environment variables that match
 
-	// If a config file is found, read it in.
-	if err := viper.ReadInConfig(); err == nil {
-		log.Debug("Using config file:", viper.ConfigFileUsed())
+	if err := viper.ReadInConfig(); err != nil {
+		utils.Log.Debugf("unable to read config file: %v", err)
+	} else {
+		utils.Log.Debug("Using config file:", viper.ConfigFileUsed())
 	}
 }
 
-// setVerbose sets the log level to debug if the -v flag is set
-func setVerbose() {
-	log.SetLevel(log.InfoLevel)
-
-	if verbose {
-		log.SetLevel(log.DebugLevel)
+// checkConfigFile returns an error unless path names an existing file.
+func checkConfigFile(path string) error {
+	stat, err := os.Stat(path)
+	if err != nil {
+		return utils.ErrReadConfigFile(err)
 	}
+	if stat.IsDir() {
+		return utils.ErrReadConfigFile(fmt.Errorf("%s is a directory", path))
+	}
+	return nil
+}
+
+// checkExplicitConfig returns an error when --config names a path that is
+// not a file, so the command does not run with an empty config. Commands
+// that do not read the meshconfig still run.
+func checkExplicitConfig(cmd *cobra.Command) error {
+	if cfgFile == utils.DefaultConfigPath || configFreeCommand(cmd) {
+		return nil
+	}
+	return checkConfigFile(cfgFile)
+}
+
+// configFreeCommand reports whether cmd does not read the meshconfig.
+// Without a subcommand, mesheryctl only prints help. Shell completion
+// (__complete) disables flag parsing, so --config never reaches it.
+func configFreeCommand(cmd *cobra.Command) bool {
+	return !cmd.HasParent() || cmd.Name() == "help" || cmd.Name() == "completion"
+}
+
+// checkConfigInOwnHooks makes commands under c that define their own
+// persistent pre-run hook run checkExplicitConfig first: cobra runs only the
+// nearest such hook, so the root one is skipped for them.
+func checkConfigInOwnHooks(c *cobra.Command) {
+	for _, sub := range c.Commands() {
+		pre, preE := sub.PersistentPreRun, sub.PersistentPreRunE
+		if pre != nil || preE != nil {
+			sub.PersistentPreRun = nil
+			sub.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+				if err := checkExplicitConfig(cmd); err != nil {
+					return err
+				}
+				if preE != nil {
+					return preE(cmd, args)
+				}
+				pre(cmd, args)
+				return nil
+			}
+		}
+		checkConfigInOwnHooks(sub)
+	}
+}
+
+// Cobra parses flags before running OnInitialize. Look up the selected
+// command so -o is interpreted according to its own flags (it can also
+// mean a file path or organization ID).
+func structuredOutputRequested(args []string) bool {
+	cmd, _, err := RootCmd.Find(args)
+	if err != nil {
+		return false
+	}
+	output := cmd.Flags().Lookup("output-format")
+	if output == nil || !output.Changed {
+		return false
+	}
+	format := output.Value.String()
+	return strings.EqualFold(format, "json") || strings.EqualFold(format, "yaml")
 }
 
 func setupLogger() {
-	utils.SetupMeshkitLogger(verbose, nil)
+	// default log level is info
+	logLevel := logrus.InfoLevel
+
+	// log level to debug if the -v flag is set
+	if verbose {
+		logLevel = logrus.DebugLevel
+	}
+
+	utils.Log = mesheryctllogger.GetMeshkitLogger(logLevel)
+	if structuredOutputRequested(os.Args[1:]) || connections.DiagnosticsRequested() || system.SignupJSONOutputRequested() {
+		utils.Log.UpdateLogOutput(os.Stderr)
+	}
 }

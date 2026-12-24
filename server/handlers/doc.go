@@ -1,63 +1,59 @@
-// Package handlers Meshery API.
-//
-// the purpose of this application is to provide an application
-// that is using plain go code to define an API
-//
-// This should demonstrate all the possible comment annotations
-// that are available to turn go code into a fully compliant swagger 2.0 spec
-//
-//	Schemes: http
-//	BasePath: /
-//	Version: 0.4.27
-//	License: Apache-2.0 http://www.apache.org/licenses/LICENSE-2.0.txt
-//
-//	Consumes:
-//	- application/json
-//	- multipart/form-data
-//
-//	Produces:
-//	- application/json
-//
-//	Security:
-//	- token: []
-//
-//	SecurityDefinitions:
-//	token:
-//	     type: apiKey
-//	     name: token
-//	     in: cookie
-//
-// swagger:meta
 package handlers
 
 import (
 	"bytes"
 
 	"github.com/go-openapi/strfmt"
-	"github.com/layer5io/meshery/server/models"
-	SMP "github.com/layer5io/service-mesh-performance/spec"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshery/server/models/connections"
+	"github.com/meshery/meshery/server/models/environments"
+	"github.com/meshery/meshkit/models/events"
+	system "github.com/meshery/schemas/models/v1beta1/system"
+	workspace "github.com/meshery/schemas/models/v1beta1/workspace"
+	perfprofile "github.com/meshery/schemas/models/v1beta3/performance_profile"
 	v1 "k8s.io/api/core/v1"
 )
 
-// Returns all meshery patterns
-// swagger:response mesheryPatternsResponseWrapper
+type userInfo struct {
+	// in: body
+	Body models.User
+}
+
+type users struct {
+	// in: body
+	Body models.AllUsers
+}
+
+type usersParameterWrapper struct {
+	// in: query
+	Page int64 `json:"page"`
+	// in: query
+	PageSize int64 `json:"pageSize"`
+	// in: query
+	Search string `json:"search"`
+	// in: order
+	Order string `json:"order"`
+	// in: filter
+	Filter string `json:"filter"`
+}
+
+type usersKeys struct {
+	Body models.UserKeys
+}
+
 type mesheryPatternsResponseWrapper struct {
 	// in: body
 	Body models.PatternsAPIResponse
 }
 
-// Returns a single meshery pattern
-// swagger:response mesheryPatternResponseWrapper
 type mesheryPatternResponseWrapper struct {
 	// in: body
 	Body models.MesheryPattern
 }
 
-// swagger:response noContentWrapper
 type noContentWrapper struct {
 }
 
-// swagger:parameters idGetMesheryPattern idDeleteMesheryPattern idGetSinglePerformanceProfile idDeletePerformanceProfile idGETProfileResults idDeleteSchedules idGetSingleSchedule idDeleteMesheryApplicationFile idGetMesheryApplication idDeleteMesheryFilter idGetMesheryFilter
 type IDParameterWrapper struct {
 	// id for a specific
 	// in: path
@@ -65,221 +61,114 @@ type IDParameterWrapper struct {
 	ID strfmt.UUID `json:"id"`
 }
 
-// Returns all the performance profiles
-// swagger:response performanceProfilesResponseWrapper
 type performanceProfilesResponseWrapper struct {
 	// in: body
 	Body models.PerformanceProfilesAPIResponse
 }
 
-// Returns all performance results
-// swagger:response performanceResultsResponseWrapper
 type performanceResultsResponseWrapper struct {
 	// in: body
 	Body models.PerformanceResultsAPIResponse
 }
 
-// Returns a single performance profile
-// swagger:response performanceProfileResponseWrapper
 type performanceProfileResponseWrapper struct {
 	// in: body
 	Body models.PerformanceProfile
 }
 
-// Save a performance profile
-// swagger:parameters idSavePerformanceProfile
 type performanceProfileParameterWrapper struct {
 	// in: body
 	Body *models.PerformanceProfileParameters
 }
 
-// Run a performance test with params
-// swagger:parameters idRunPerformanceTest
 type performanceTestParameterWrapper struct {
 	// in: query
 	Body *models.PerformanceTestParameters
 }
 
-// swagger:parameters idPostGrafanaConfig
-type grafanaConfigParamsWrapper struct {
-	// in: body
-	// required: true
-	Body *models.GrafanaConfigParams
-}
-
-// Returns Grafana configs
-// swagger:response grafanaConfigResponseWrapper
-type grafanaConfigResponseWrapper struct {
-	// in: body
-	Body *models.Grafana
-}
-
-// Parameter to search a matching grafana board
-// swagger:parameters idGetGrafanaBoards
-type grafanaBoardsParamsWrapper struct {
-	// in: query
-	DashboardSearch string `json:"dashboardSearch"`
-}
-
-// Returns Grafana boards and panels
-// swagger:response grafanaBoardsResponseWrapper
-type grafanaBoardsResponseWrapper struct {
-	// in: body
-	Body []*models.GrafanaBoard
-}
-
-// Returns a map for v1 services
-// swagger:response v1ServicesMapResponseWrapper
 type v1ServicesMapResponseWrapper struct {
 	// in: body
 	Body map[string][]v1.Service
 }
 
-// Parameters for persisting or deleting prometheus url
-// swagger:parameters idPostPrometheusConfig
-type prometheusConfigParamsWrapper struct {
-	// in: body
-	PrometheusURL string `json:"prometheusURL,omitempty"`
-}
-
-// Returns prometheus configuration
-// swagger:response prometheusConfigResponseWrapper
-type prometheusConfigResponseWrapper struct {
-	// in: body
-	Body *models.Prometheus
-}
-
-// Response for prometheus board import
-// swagger:response prometheusBoardImportRespWrapper
-type prometheusBoardImportRespWrapper struct {
-	// in: body
-	Body *models.GrafanaBoard
-}
-
-// Returns Prometheus static board
-// swagger:response prometheusStaticBoardRespWrapper
-type prometheusStaticBoardRespWrapper struct {
-	// in: body
-	Body map[string]*models.GrafanaBoard
-}
-
-// Save selected Prometheus boards
-// swagger:parameters idPostPrometheusBoard
-type prometheusBoardParamsWrapper struct {
-	// in: body
-	// required: true
-	Body []*models.SelectedGrafanaConfig
-}
-
-// Returns User Load Test Preferencee
-// swagger:response userLoadTestPrefsRespWrapper
 type userLoadTestPrefsRespWrapper struct {
 	// in: body
 	Body *models.Preference
 }
 
-// Updates Anonymous stats
-// swagger:parameters idPostAnonymousStats
 type anonymousStatsParamsWrapper struct {
 	// in: body
 	Body                *models.PreferenceParams
 	LoadTestPreferences *models.LoadTestPreferences
 }
 
-// Returns load test preferences
-// swagger:response loadTestPreferencesWrapper
 type loadTestPreferencesRespWrapper struct {
 	// in: body
-	Body SMP.PerformanceTestConfig
+	Body perfprofile.PerformanceTestConfig
 }
 
-// Parameters Persists load test preferences
-// swagger:parameters idPostLoadPreferences
 type loadTestPreferencesParamsWrapper struct {
 	// in: body
-	Body SMP.PerformanceTestConfig
+	Body perfprofile.PerformanceTestConfig
 }
 
-// Parameter
-// swagger:parameters idDeleteLoadPreferences idGetLoadPreferences
 type UUIDParamsWrapper struct {
 	// in: query
 	UUID strfmt.UUID `json:"uuid"`
 }
 
-// Parameters to run performance tests
-// swagger:parameters idRunPerfTest
 type perfTestParamsWrapper struct {
 	// in: query
 	Query *models.PerformanceTestParameters
 	// in: body
-	Body *SMP.PerformanceTestConfig
+	Body *perfprofile.PerformanceTestConfig
 }
 
-// Returns Single test result
-// swagger:response perfSingleResultRespWrapper
 type perfSingleResultRespWrapper struct {
 	// in: body
 	Body *models.PerformanceSpec
 }
 
-// Returns Perf test preference
-// swagger:response perfTestPrefsRespWrapper
 type perfTestPrefsRespWrapper struct {
 	// in: body
 	Body *models.Preference
 }
 
-// Returns List of saved schedules
-// swagger:response schedulesResponseWrapper
 type schedulesResponseWrapper struct {
 	// in: body
 	Body models.SchedulesAPIResponse
 }
 
-// Returns a single schedules
-// swagger:response singleScheduleResponseWrapper
 type singleScheduleResponseWrapper struct {
 	// in: body
 	Body models.Schedule
 }
 
-// Return all the adapters
-// swagger:response systemAdaptersRespWrapper
 type systemAdaptersRespWrapper struct {
 	// in: body
 	Body []models.Adapter
 }
 
-// swagger:parameters idDeleteAdapterConfig idGetSystemAdapters
 type adapterParamsWrapper struct {
 	// in: query
 	Adapter string `json:"adapter"`
 }
 
-// Returns saved kubernetes config
-// swagger:response k8sConfigRespWrapper
 type k8sConfigRespWrapper struct {
 	// in: body
 	// Body *models.K8SConfig
 }
 
-// Returns kubernetes context list
-// swagger:response k8sContextsRespWrapper
 type k8sContextsRespWrapper struct {
 	// in: body
 	// Body []*models.K8SContext
 }
 
-// Parameters for updating provider choice
-// swagger:parameters idChoiceProvider
 type mesheryProviderParamsWrapper struct {
 	// in: query
 	Provider string `json:"provider"`
 }
 
-// Returns a list of available providers
-// swagger:response listProvidersRespWrapper
 type listProvidersRespWrapper struct {
 	// in: body
 	Body map[string]models.ProviderProperties
@@ -292,59 +181,40 @@ type providerPropertiesRespWrapper struct {
 	Body models.ProviderProperties
 }
 
-// Returns Meshery version
-// swagger:response mesheryVersionRespWrapper
 type mesheryVersionRespWrapper struct {
 	// in: body
-	Body Version
+	Body system.SystemVersion
 }
 
-// Returns the response of the application files
-// swagger:response applicationFilesResponseWrapper
 type applicationFilesResponseWrapper struct {
 	// in: body
 	Body *models.MesheryApplication
 }
 
-// Parameters for uploading a yaml file
-// swagger:parameters idPostDeployApplicationFile idPostDeployPattern typeGetApplication typePutApplication
 type applicationFileParamsWrapper struct {
-	// in: formData
-	//
-	// swagger:file
 	FormFile *bytes.Buffer `json:"Upload Yaml/Yml File"`
 }
 
-// Fetches a single Meshery Application
-// swagger:response mesheryApplicationResponseWrapper
 type mesheryApplicationResponseWrapper struct {
 	// in: body
 	Body models.MesheryApplication
 }
 
-// Returns all meshery applications
-// swagger:response mesheryApplicationsResponseWrapper
 type mesheryApplicationsResponseWrapper struct {
 	// in: body
 	Body models.ApplicationsAPIResponse
 }
 
-// Returns all the meshery adapters
-// swagger:response mesheryAdaptersRespWrapper
 type mesheryAdaptersRespWrapper struct {
 	// in: body
 	Body []*models.Adapter
 }
 
-// Parameter for meshery adapter location-url
-// swagger:parameters idPostAdapterConfig
 type mesheryAdapterParamsWrapper struct {
 	// in: body
 	MeshLocationURL string `json:"meshLocationURL"`
 }
 
-// Parameters for meshery operations
-// swagger:parameters idPostAdapterOperation
 type adapterOpsParamsWrapper struct {
 	Adapter    string `json:"adapter"`
 	Query      string `json:"query"`
@@ -353,23 +223,238 @@ type adapterOpsParamsWrapper struct {
 	Delete     string `json:"deleteOp"`
 }
 
-// Returns a single meshery filter
-// swagger:response mesheryFilterResponseWrapper
 type mesheryFilterResponseWrapper struct {
 	// in: body
 	Body models.MesheryFilter
 }
 
-// Returns all meshery filters
-// swagger:response mesheryFiltersResponseWrapper
 type mesheryFiltersResponseWrapper struct {
 	// in: body
 	Body models.FiltersAPIResponse
 }
 
-// Returns the response of the Filter files
-// swagger:response FilterFilesResponseWrapper
 type filterFilesResponseWrapper struct {
 	// in: body
 	Body *models.MesheryFilter
 }
+
+type meshmodelModelsResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelsAPIResponse
+}
+
+type meshmodelModelsDuplicateResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelsDuplicateAPIResponse
+}
+
+type meshmodelComponentsResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelComponentsAPIResponse
+}
+
+type meshmodelComponentsDuplicateResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelComponentsDuplicateAPIResponse
+}
+
+type meshsyncResourcesResponseWrapper struct {
+	// in: body
+	Body *models.MeshSyncResourcesAPIResponse
+}
+
+type meshmodelRelationshipsResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelRelationshipsAPIResponse
+}
+
+type meshmodelPoliciesResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelPoliciesAPIResponse
+}
+
+type meshmodelCategoriesResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelCategoriesAPIResponse
+}
+
+type meshmodelRegistrantsResponseWrapper struct {
+	// in: body
+	Body *models.MeshmodelRegistrantsAPIResponse
+}
+
+type systemDatabaseResponseWrapper struct {
+	// in: body
+	Body *system.SystemDatabaseSummary
+}
+
+type systemK8sContextsResponseWrapper struct {
+	// in: body
+	Body *models.MesheryK8sContextPage
+}
+
+type smiResultsResponseWrapper struct {
+	// in: body
+	Body *models.SmiResultPage
+}
+
+type mesheryApplicationTypesResponseWrapper struct {
+	// in: body
+	Body []models.ApplicationTypeResponse
+}
+
+type mesheryConnectionResponseWrapper struct {
+	// in: body
+	Body connections.Connection
+}
+
+type mesheryConnectionsResponseWrapper struct {
+	// in: body
+	Body *connections.ConnectionPage
+}
+
+type mesheryConnectionsStatusPage struct {
+	// in: body
+	Body *connections.ConnectionsStatusPage
+}
+
+type environmentResponseWrapper struct {
+	// in: body
+	Body *environments.EnvironmentData
+}
+
+type environmentsResponseWrapper struct {
+	// in: body
+	Body *environments.EnvironmentPage
+}
+
+type workspacesResponseWrapper struct {
+	// in: body
+	Body *workspace.WorkspacePage
+}
+
+type workspaceResponseWrapper struct {
+	// in: body
+	Body *workspace.Workspace
+}
+
+type workspaceDesignsMappingResponseWrapper struct {
+	// in: body
+	Body *workspace.WorkspacesDesignsMapping
+}
+
+type workspaceEnvironmentsMappingResponseWrapper struct {
+	// in: body
+	Body *workspace.WorkspacesEnvironmentsMapping
+}
+
+type eventResponseWrapper struct {
+	// in: body
+	Body *events.Event
+}
+
+type eventsResponseWrapper struct {
+	// in: body
+	Body *models.EventsResponse
+}
+
+type possibleTransitions struct {
+	//in: body
+	Body map[string]map[connections.ConnectionStatus][]connections.ConnectionStatus
+}
+
+type orgsResponseWrapper struct {
+	// in: body
+	Body *models.OrganizationsPage
+}
+
+type mesheryPatternSourceContentResponseWrapper struct {
+	// in: body
+	Body []byte
+}
+
+type meshsyncResourcesSummaryResponseWrapper struct {
+	// in: body
+	Body *models.MeshSyncResourcesSummaryAPIResponse
+}
+
+// Payload for meshery pattern file deploy handler idPostDeployPattern idDeleteDeployPattern
+type mesheryPatternFileDeployPayloadWrapper struct {
+	// in: body
+	Body *models.MesheryPatternFileDeployPayload
+}
+
+// Blank identifier declarations keep swagger-only wrapper types reachable for linting.
+var (
+	_ userInfo
+	_ users
+	_ usersParameterWrapper
+	_ usersKeys
+	_ mesheryPatternsResponseWrapper
+	_ mesheryPatternResponseWrapper
+	_ noContentWrapper
+	_ IDParameterWrapper
+	_ performanceProfilesResponseWrapper
+	_ performanceResultsResponseWrapper
+	_ performanceProfileResponseWrapper
+	_ performanceProfileParameterWrapper
+	_ performanceTestParameterWrapper
+	_ v1ServicesMapResponseWrapper
+	_ userLoadTestPrefsRespWrapper
+	_ anonymousStatsParamsWrapper
+	_ loadTestPreferencesRespWrapper
+	_ loadTestPreferencesParamsWrapper
+	_ UUIDParamsWrapper
+	_ perfTestParamsWrapper
+	_ perfSingleResultRespWrapper
+	_ perfTestPrefsRespWrapper
+	_ schedulesResponseWrapper
+	_ singleScheduleResponseWrapper
+	_ systemAdaptersRespWrapper
+	_ adapterParamsWrapper
+	_ k8sConfigRespWrapper
+	_ k8sContextsRespWrapper
+	_ mesheryProviderParamsWrapper
+	_ listProvidersRespWrapper
+	_ providerPropertiesRespWrapper
+	_ mesheryVersionRespWrapper
+	_ applicationFilesResponseWrapper
+	_ applicationFileParamsWrapper
+	_ mesheryApplicationResponseWrapper
+	_ mesheryApplicationsResponseWrapper
+	_ mesheryAdaptersRespWrapper
+	_ mesheryAdapterParamsWrapper
+	_ adapterOpsParamsWrapper
+	_ mesheryFilterResponseWrapper
+	_ mesheryFiltersResponseWrapper
+	_ filterFilesResponseWrapper
+	_ meshmodelModelsResponseWrapper
+	_ meshmodelModelsDuplicateResponseWrapper
+	_ meshmodelComponentsResponseWrapper
+	_ meshmodelComponentsDuplicateResponseWrapper
+	_ meshsyncResourcesResponseWrapper
+	_ meshmodelRelationshipsResponseWrapper
+	_ meshmodelPoliciesResponseWrapper
+	_ meshmodelCategoriesResponseWrapper
+	_ meshmodelRegistrantsResponseWrapper
+	_ systemDatabaseResponseWrapper
+	_ systemK8sContextsResponseWrapper
+	_ smiResultsResponseWrapper
+	_ mesheryApplicationTypesResponseWrapper
+	_ mesheryConnectionResponseWrapper
+	_ mesheryConnectionsResponseWrapper
+	_ mesheryConnectionsStatusPage
+	_ environmentResponseWrapper
+	_ environmentsResponseWrapper
+	_ workspacesResponseWrapper
+	_ workspaceResponseWrapper
+	_ workspaceDesignsMappingResponseWrapper
+	_ workspaceEnvironmentsMappingResponseWrapper
+	_ eventResponseWrapper
+	_ eventsResponseWrapper
+	_ possibleTransitions
+	_ orgsResponseWrapper
+	_ mesheryPatternSourceContentResponseWrapper
+	_ meshsyncResourcesSummaryResponseWrapper
+	_ mesheryPatternFileDeployPayloadWrapper
+)

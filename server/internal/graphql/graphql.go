@@ -1,19 +1,21 @@
 package graphql
 
 import (
+	"context"
 	"net/http"
-	"time"
 
+	"github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
 	"github.com/99designs/gqlgen/graphql/playground"
-	"github.com/gorilla/websocket"
-	"github.com/layer5io/meshery/server/internal/graphql/generated"
-	"github.com/layer5io/meshery/server/internal/graphql/resolver"
-	"github.com/layer5io/meshery/server/models"
-	"github.com/layer5io/meshkit/broker"
-	"github.com/layer5io/meshkit/logger"
-	"github.com/layer5io/meshkit/utils/broadcast"
+	"github.com/meshery/meshery/server/handlers"
+	"github.com/meshery/meshery/server/internal/graphql/dataloader"
+	"github.com/meshery/meshery/server/internal/graphql/generated"
+	"github.com/meshery/meshery/server/internal/graphql/resolver"
+	"github.com/meshery/meshery/server/models"
+	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/logger"
+	"github.com/meshery/meshkit/utils/broadcast"
 )
 
 type Options struct {
@@ -35,23 +37,35 @@ func New(opts Options) http.Handler {
 		Broadcast: opts.Broadcaster,
 	}
 
-	srv := handler.New(generated.NewExecutableSchema(generated.Config{
+	config := generated.Config{
 		Resolvers: res,
-	}))
+	}
+	config.Directives.KubernetesMiddleware = func(ctx context.Context, obj interface{}, next graphql.Resolver) (res interface{}, err error) {
 
+		handler, _ := ctx.Value(models.HandlerKey).(*handlers.Handler)
+		user, _ := ctx.Value(models.UserCtxKey).(*models.User)
+		provider, _ := ctx.Value(models.ProviderCtxKey).(models.Provider)
+		ctx, err = handlers.KubernetesMiddleware(ctx, handler, provider, user, []string{})
+		if err != nil {
+			return nil, err
+		}
+		return next(ctx)
+	}
+
+	srv := handler.New(generated.NewExecutableSchema(config))
+
+	// Only request/response transports. The schema has no `type Subscription`
+	// any more, so the graphql-ws WebSocket transport served nothing — and its
+	// upgrader accepted any Origin. Real-time surfaces use Server-Sent Events.
 	srv.AddTransport(transport.POST{})
 	srv.AddTransport(transport.GET{})
-	srv.AddTransport(transport.Websocket{
-		KeepAlivePingInterval: 10 * time.Second,
-		Upgrader: websocket.Upgrader{
-			CheckOrigin: func(r *http.Request) bool {
-				// Allow any origin to establish websocket connection
-				return true
-			},
-		},
+
+	dlMiddleware := dataloader.Middleware(func(ctx context.Context) models.GenericPersisterGetter {
+		provider, _ := ctx.Value(models.ProviderCtxKey).(models.GenericPersisterGetter)
+		return provider
 	})
 
-	return srv
+	return dlMiddleware(srv)
 }
 
 // NewPlayground returns a graphql playground instance

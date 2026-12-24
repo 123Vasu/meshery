@@ -1,33 +1,79 @@
+// Copyright Meshery Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package filter
 
 import (
-	"fmt"
-
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
-	"github.com/pkg/errors"
+	mesheryctlflags "github.com/meshery/meshery/mesheryctl/internal/cli/pkg/flags"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 )
 
-var (
-	availableSubcommands []*cobra.Command
-	file                 string
-)
+type filterFlags struct {
+	Count bool `json:"count" validate:"boolean"`
+}
+
+var filterFlagsProvided filterFlags
+
+var availableSubcommands []*cobra.Command
 
 // FilterCmd represents the root command for filter commands
 var FilterCmd = &cobra.Command{
 	Use:   "filter",
-	Short: "Service Mesh Filter Management",
-	Long:  ``,
+	Short: "Manage WebAssembly filters",
+	Long: `View, list, delete, and import WebAssembly filters
+Find more information at: https://docs.meshery.io/reference/mesheryctl/filter`,
 	Example: `
-// Base command for WASM filters (experimental feature)
-mesheryctl exp filter [subcommands]	
-	`,
+// Display total count of all available filters
+mesheryctl filter --count
+
+// List filters (first 25 by default; use --page or --pagesize for more)
+mesheryctl filter list
+
+// View a specific filter by name or ID
+mesheryctl filter view [filter-name | ID]
+
+// Delete a filter by name or ID
+mesheryctl filter delete [filter-name | ID]
+
+// Import a WASM filter from a local file or remote URI
+mesheryctl filter import [filepath | URI]
+`,
+	PreRunE: func(cmd *cobra.Command, args []string) error {
+		return mesheryctlflags.ValidateCmdFlags(cmd, &filterFlagsProvided)
+	},
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if filterFlagsProvided.Count {
+			mctlCfg, err := config.GetMesheryCtl(viper.GetViper())
+			if err != nil {
+				return err
+			}
+			response, err := fetchFilters(mctlCfg.GetBaseMesheryURL(), "", filterListFlagsProvided.PageSize, 0)
+			if err != nil {
+				utils.Log.Error(err)
+				return ErrFetchFilter(err)
+			}
+			utils.DisplayCount("filter", int64(response.TotalCount))
+			return nil
+		}
 		if len(args) == 0 {
 			return cmd.Help()
 		}
 		if ok := utils.IsValidSubcommand(availableSubcommands, args[0]); !ok {
-			return errors.New(utils.FilterError(fmt.Sprintf("'%s' is a invalid command.  Use 'mesheryctl exp filter --help' to display usage guide.\n", args[0])))
+			return ErrInvalidFilterCommand(args[0], "")
 		}
 		return nil
 	},
@@ -35,7 +81,8 @@ mesheryctl exp filter [subcommands]
 
 func init() {
 	FilterCmd.PersistentFlags().StringVarP(&utils.TokenFlag, "token", "t", "", "Path to token file default from current context")
+	FilterCmd.Flags().BoolVarP(&filterFlagsProvided.Count, "count", "", false, "(optional) Get the number of filters in total")
+	availableSubcommands = []*cobra.Command{viewCmd, deleteCmd, listCmd, importCmd}
 
-	availableSubcommands = []*cobra.Command{applyCmd, viewCmd, deleteCmd, listCmd}
 	FilterCmd.AddCommand(availableSubcommands...)
 }

@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,11 +18,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/layer5io/meshery/mesheryctl/internal/cli/root/config"
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	"github.com/meshery/meshery/mesheryctl/internal/cli/root/config"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 	"github.com/pkg/errors"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -42,73 +41,73 @@ func IsBetaOrStable(str string) bool {
 	return str == "edge" || str == "stable"
 }
 
+// validateChannelArgs validates the channel and version arguments upfront
+// before any PreRunE health checks or confirmation prompts are executed.
+func validateChannelArgs(subcommand string) func(cmd *cobra.Command, args []string) error {
+	return func(_ *cobra.Command, args []string) error {
+		if len(args) != 1 {
+			return utils.ErrInvalidArgument(errors.New(utils.SystemChannelSubError("Only one release channel can be specified as an argument.\n", subcommand)))
+		}
+
+		channelVersion := args[0]
+		channelNameSeparated := strings.SplitN(channelVersion, "-", 2)
+
+		if !IsBetaOrStable(channelNameSeparated[0]) {
+			return ErrSystemSetInvalidReleaseChannel(channelNameSeparated[0])
+		}
+
+		if len(channelNameSeparated) > 1 {
+			switch channelNameSeparated[0] {
+			case "edge":
+				if channelNameSeparated[1] != "latest" {
+					return ErrSystemSetInvalidEdgeRelease(channelNameSeparated[1])
+				}
+			case "stable":
+				// valid stable channel
+			}
+		}
+
+		return nil
+	}
+}
+
 var viewCmd = &cobra.Command{
 	Use:   "view",
-	Short: "view release channel and version",
-	Long:  `View release channel and version of context in focus`,
+	Short: "View release channel and version",
+	Long: `View release channel and version of context in focus
+Find more information at: https://docs.meshery.io/reference/mesheryctl/system/channel/view`,
 	Example: `
 // View current release channel
 mesheryctl system channel view
+
+// View release channel for all contexts
+mesheryctl system channel view --all
 	`,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	Args: func(cmd *cobra.Command, args []string) error {
 		if len(args) != 0 {
-			return errors.New(utils.SystemChannelSubError("this command takes no arguments.\n", "view"))
+			return utils.ErrInvalidArgument(errors.New(utils.SystemChannelSubError("No argument expected.\n", "view")))
 		}
-		mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
-		if err != nil {
-			log.Fatalln(err, "error processing config")
-		}
-		focusedContext := tempContext
-		if focusedContext == "" {
-			focusedContext = mctlCfg.CurrentContext
-		}
-
-		if showForAllContext {
-			for k, v := range mctlCfg.Contexts {
-				log.Println(PrintChannelAndVersionToStdout(v, k))
-				log.Println()
-			}
-			log.Printf("Current Context: %v", focusedContext)
-			return nil
-		}
-
-		err = mctlCfg.SetCurrentContext(focusedContext)
-		if err != nil {
-			return err
-		}
-
-		currCtx, err := mctlCfg.GetCurrentContext()
-		if err != nil {
-			return err
-		}
-		log.Print(PrintChannelAndVersionToStdout(*currCtx, focusedContext))
-		log.Println()
 		return nil
+	},
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return viewContextDetails(cmd, showForAllContext, PrintChannelAndVersionToStdout)
 	},
 }
 
 var setCmd = &cobra.Command{
 	Use:   "set [stable|stable-version|edge|edge-version]",
-	Short: "set release channel and version",
-	Long:  `Set release channel and version of context in focus`,
+	Short: "Set release channel and version",
+	Long: `Set release channel and version of context in focus
+Find more information at: https://docs.meshery.io/reference/mesheryctl/system/channel/set`,
 	Example: `
 // Subscribe to release channel or version
 mesheryctl system channel set [stable|stable-version|edge|edge-version]
 	`,
-	Args: func(_ *cobra.Command, args []string) error {
-		const errMsg = `Please provide either 'stable' or 'edge' release channel. Usage: mesheryctl system channel set [stable|stable-version|edge|edge-version]`
-		if len(args) == 0 {
-			return fmt.Errorf("release channel not specified\n\n%v", errMsg)
-		} else if len(args) > 1 {
-			return fmt.Errorf("too many arguments.\n\n%v", errMsg)
-		}
-		return nil
-	},
+	Args: validateChannelArgs("set"),
 	RunE: func(cmd *cobra.Command, args []string) error {
-
 		mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
 
 		focusedContext := mctlCfg.CurrentContext
@@ -119,70 +118,60 @@ mesheryctl system channel set [stable|stable-version|edge|edge-version]
 
 		channelVersion := args[0]
 
-		channelNameSeperated := strings.SplitN(channelVersion, "-", 2)
+		channelNameSeparated := strings.SplitN(channelVersion, "-", 2)
 
-		if !IsBetaOrStable(channelNameSeperated[0]) {
-			return errors.New("No release channel subscription found. " +
-				"Please subscribe to either the 'stable' or 'edge' release channel")
+		if !IsBetaOrStable(channelNameSeparated[0]) {
+			return ErrSystemSetInvalidReleaseChannel(channelNameSeparated[0])
 		}
 
 		version := "latest"
 
-		if len(channelNameSeperated) > 1 {
-			if channelNameSeperated[0] == "edge" {
-				if channelNameSeperated[1] != "latest" {
-					return errors.New("edge channel only supports latest as version argument")
+		if len(channelNameSeparated) > 1 {
+			switch channelNameSeparated[0] {
+			case "edge":
+				if channelNameSeparated[1] != "latest" {
+					return ErrSystemSetInvalidEdgeRelease(channelNameSeparated[1])
 				}
-			} else if channelNameSeperated[0] == "stable" {
-				if channelNameSeperated[1] != "latest" {
-					currCtx := mctlCfg.Contexts[focusedContext]
-					currCtx.Version = channelNameSeperated[1]
-				}
+			case "stable":
+				// version is set after the switch block
 			}
-			version = channelNameSeperated[1]
+			version = channelNameSeparated[1]
 		}
 
 		ContextContent, ok := mctlCfg.Contexts[focusedContext]
 		if !ok {
-			return errors.New("error while trying to fetch context content")
+			return ErrContextContent()
 		}
 
 		ContextContent.Version = version
-		ContextContent.Channel = channelNameSeperated[0]
+		ContextContent.Channel = channelNameSeparated[0]
 
 		err = ContextContent.ValidateVersion()
 		if err != nil {
-			return err
+			return ErrValidateVersion(err)
 		}
 
-		mctlCfg.Contexts[focusedContext] = ContextContent
-		viper.Set("contexts", mctlCfg.Contexts)
-		err = viper.WriteConfig()
+		err = config.WriteConfigWithContextRollback(mctlCfg, func() {
+			mctlCfg.Contexts[focusedContext] = ContextContent
+			viper.Set("contexts", mctlCfg.Contexts)
+		})
 		if err != nil {
-			return err
+			return ErrWriteConfig(err)
 		}
-		log.Infof("Channel set to %s-%s", ContextContent.Channel, ContextContent.Version)
+		utils.Log.Infof("Channel set to %s-%s", ContextContent.Channel, ContextContent.Version)
 		return nil
 	},
 }
 
 var switchCmd = &cobra.Command{
 	Use:   "switch [stable|stable-version|edge|edge-version]",
-	Short: "switch release channel and version",
-	Long:  `Switch release channel and version of context in focus`,
+	Short: "Switch release channel and version",
+	Long: `Switch release channel and version of context in focus
+Find more information at: https://docs.meshery.io/reference/mesheryctl/system/channel/switch`,
 	Example: `
 // Switch between release channels
 mesheryctl system channel switch [stable|stable-version|edge|edge-version]
 	`,
-	Args: func(_ *cobra.Command, args []string) error {
-		const errMsg = `Please provide either 'stable' or 'edge' release channel. Usage: mesheryctl system channel switch [stable|stable-version|edge|edge-version]`
-		if len(args) == 0 {
-			return fmt.Errorf("release channel not specified\n\n%v", errMsg)
-		} else if len(args) > 1 {
-			return fmt.Errorf("too many arguments.\n\n%v", errMsg)
-		}
-		return nil
-	},
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		//Check prerequisite
 		hcOptions := &HealthCheckOptions{
@@ -192,17 +181,18 @@ mesheryctl system channel switch [stable|stable-version|edge|edge-version]
 		}
 		hc, err := NewHealthChecker(hcOptions)
 		if err != nil {
-			return errors.Wrapf(err, "failed to initialize healthchecker")
+			return err
 		}
 		return hc.RunPreflightHealthChecks()
 	},
+	Args: validateChannelArgs("switch"),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		userResponse := false
-
 		mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
+			return err
 		}
+
 		focusedContext := tempContext
 		if focusedContext == "" {
 			focusedContext = mctlCfg.CurrentContext
@@ -213,11 +203,14 @@ mesheryctl system channel switch [stable|stable-version|edge|edge-version]
 			userResponse = true
 		} else {
 			// ask user for confirmation
-			userResponse = utils.AskForConfirmation("The Meshery deployment in context '" + focusedContext + "' will be replaced with a new Meshery deployment and channel subscription. Are you sure you want to continue")
+			userResponse, err = utils.AskForConfirmation("The Meshery deployment in context '" + focusedContext + "' will be replaced with a new Meshery deployment and channel subscription. Are you sure you want to continue")
+			if err != nil {
+				return err
+			}
 		}
 
 		if !userResponse {
-			return errors.New("channel switch aborted")
+			return ErrSwitchChannelResponse()
 		}
 
 		err = setCmd.RunE(cmd, args)
@@ -236,37 +229,38 @@ mesheryctl system channel switch [stable|stable-version|edge|edge-version]
 var channelCmd = &cobra.Command{
 	Use:   "channel",
 	Short: "Switch between release channels",
-	Long:  `Subscribe to a release channel. Choose between either 'stable' or 'edge' channels.`,
+	Long: `Subscribe to a release channel. Choose between either 'stable' or 'edge' channels.
+Find more information at: https://docs.meshery.io/reference/mesheryctl/system/channel`,
 	Example: `
 // Subscribe to release channel or version
 mesheryctl system channel
+
 // To set the channel
 mesheryctl system channel set [stable|stable-version|edge|edge-version]
+
 // To pin/set the channel to a specific version
 mesheryctl system channel set stable-v0.6.0
+
 // To view release channel and version
 mesheryctl system channel view
+
 // To switch release channel and version
 mesheryctl system channel switch [stable|stable-version|edge|edge-version]
 	`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(args) == 0 {
-			return errors.New(utils.SystemChannelSubError("please specify a flag or subcommand. Use 'mesheryctl system channel --help' to display user guide.\n", "channel"))
-		}
-		if ok := utils.IsValidSubcommand(availableSubcommands, args[0]); !ok {
-			return errors.New(utils.SystemChannelSubError(fmt.Sprintf("'%s' is an invalid subcommand. Please provide required options from [set/switch/view]. Use 'mesheryctl system channel --help' to display usage guide.\n", args[0]), "channel"))
-		}
 		mctlCfg, err = config.GetMesheryCtl(viper.GetViper())
 		if err != nil {
-			log.Fatalln(err, "error processing config")
-		}
-		err = viewCmd.RunE(cmd, args)
-		if err != nil {
 			return err
 		}
-		err = cmd.Usage()
-		if err != nil {
-			return err
+
+		// If no subcommands are provided, show usage
+		if len(args) == 0 {
+			return cmd.Help()
+		}
+
+		// If an invalid subcommand is provided, return error
+		if !utils.IsValidSubcommand(availableSubcommands, args[0]) {
+			return utils.ErrInvalidArgument(errors.New(utils.SystemChannelSubError(fmt.Sprintf("'%s' is an invalid subcommand. Please provide required options from [set/switch/view]. Use 'mesheryctl system channel --help' to display usage guide.\n", args[0]), "channel")))
 		}
 		return nil
 	},

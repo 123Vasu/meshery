@@ -7,6 +7,7 @@
 scalar Map
 scalar Time
 scalar Any
+directive @KubernetesMiddleware on FIELD_DEFINITION
 
 # Service Mesh Types
 enum MeshType {
@@ -67,18 +68,23 @@ enum MesheryControllerStatus {
     NOTDEPLOYED
     DEPLOYING
     UNKOWN
+    UNDEPLOYED
+    ENABLED
+    RUNNING
+    CONNECTED
   }
 
 type MesheryControllersStatusListItem {
-    contextId: String!
-    controller: MesheryController! 
+    connectionID: String!
+    controller: MesheryController!
     status: MesheryControllerStatus!
+    version: String!
   }
 
 type MeshSyncEvent {
     type: String!
     object: Any!
-    contextId: String!
+    connectionID: String!
   }
 
 
@@ -109,23 +115,15 @@ type Error {
 
 # ================ DASHBOARD ================
 
-type Resource {
-  # Name of resource
-  kind: String!,
-  # Number of resouce
-  count: Int!
-}
-
-# Details about discovered workloads
-type ClusterResources {
-  resources: [Resource!]!,
-}
+# NOTE: the Resource / ClusterResources types were removed along with
+# subscribeClusterResources. Cluster resource counts are served over REST by
+# GET /api/system/meshsync/resources/summary.
 
 # =================== ADDONS =====================
 
 # Input for changing Addon Status
 input AddonStatusInput {
-  # Filter by Serice Mesh
+  # Filter by Service Mesh
   selector: MeshType
   #kubernetes context ID
   k8scontextID: String!
@@ -191,7 +189,7 @@ type Container_Port {
 input ServiceMeshFilter {
   # Filter by Service Mesh
   type: MeshType
-  k8sClusterIDs: [String!] 
+  k8sClusterIDs: [String!]
 }
 
 # Control Plane data for a particular Mesh
@@ -221,37 +219,20 @@ type ControlPlaneMember {
   data_planes: [Container!]
 }
 
+# ============== MESHSYNC =============================
+
+enum MeshSyncEventType {
+  ADDED,
+  MODIFIED,
+  DELETED
+}
+
 # ============== OPERATOR =============================
 
 # Input for status change of Meshery Operator
 input OperatorStatusInput {
   # Desired status for Meshery Operator
   targetStatus: Status!
-  
-  contextID: String!
-}
-
-type OperatorStatusPerK8sContext{
-  contextID: String!
-  operatorStatus: OperatorStatus!
-}
-type OperatorControllerStatusPerK8sContext{
-  contextID: String!
-  OperatorControllerStatus: OperatorControllerStatus!
-}
-# Status of Meshery Operator and its controllers
-type OperatorStatus {
-  # Status of Meshery Operator
-  status: Status!
-
-  # Verion of Meshery Operator
-  version: String!
-
-  # Details about various Controllers of Meshery Operator
-  controllers: [OperatorControllerStatus!]!
-
-  # Error Logs encountered by Meshery Operator
-  error: Error
 
   contextID: String!
 }
@@ -270,7 +251,7 @@ type OperatorControllerStatus {
   # Controller Error Log
   error: Error
 
-  contextID: String!
+  connectionID: String!
 
 }
 
@@ -287,50 +268,29 @@ type NameSpace {
 type K8sContext {
   id: String!,
   name: String!,
-  auth: Map!,
-  cluster: Map!,
   server: String!,
   owner: ID!,
-  created_by: ID!,
-  meshery_instance_id: ID!,
-  kubernetes_server_id: ID!,
-  deployment_type: String!,
-  updated_at: String!,
-  created_at: String!
+  createdBy: ID!,
+  mesheryInstanceId: ID!,
+  kubernetesServerId: ID!,
+  deploymentType: String!,
+  version: String!,
+  updatedAt: String!,
+  createdAt: String!,
+  connectionId: String!
 }
 
 type K8sContextsPage {
   total_count: Int!,
-  contexts: [K8sContext]! 
+  contexts: [K8sContext]!
 }
 
 # ================= Configuration ===================
 
-type ConfigurationPage {
-  applications: ApplicationPage
-  patterns: PatternPageResult
-  filters: FilterPage
-}
-
-# ================= Applications ====================
-
-type ApplicationPage {
-  page: Int!
-  page_size: Int!
-  total_count: Int!
-  applications: [ApplicationResult]
-}
-
-type ApplicationResult {
-  id: ID!
-  name: String!
-  application_file: String!
-  type: NullString!
-  user_id: String!
-  location: Location!
-  created_at: String
-  updated_at: String
-}
+# NOTE: ConfigurationPage / ApplicationPage / ApplicationResult / FilterPage /
+# FilterResult were removed along with subscribeConfiguration. Patterns and
+# filters are served over REST (GET /api/pattern, GET /api/filter) and the UI
+# refetches via RTK cache invalidation.
 
 type NullString {
   String: String!
@@ -339,35 +299,17 @@ type NullString {
 
 # ================= Filters =======================
 
-type FilterPage {
-  page: Int!
-  page_size: Int!
-  total_count: Int!
-  filters: [FilterResult]
-}
-
-type FilterResult {
-  id: ID!
-  name: String!
-  filter_file: String!
-  user_id: String!
-  location: Location!
-  visibility: String!
-  catalog_data: Map
-  created_at: String
-  updated_at: String
-}
-
 type CatalogFilter {
   id: ID!
   name: String!
   filter_file: String!
-  user_id: String!
+  owner: String!
   location: Location!
+  filter_resource: String!
   visibility: String!
   catalog_data: Map
   created_at: String
-  updated_at: String 
+  updated_at: String
 }
 
 # ============== Patterns =================================
@@ -382,7 +324,7 @@ type PatternPageResult {
 type PatternResult {
   id: ID!
   name: String!
-  user_id: String!
+  owner: String!
   location: Location!
   pattern_file: String!
   visibility: String!
@@ -391,6 +333,7 @@ type PatternResult {
   errmsg: String
   created_at: String
   updated_at: String
+  type: NullString
 }
 
 type Location {
@@ -403,7 +346,7 @@ type Location {
 type CatalogPattern {
   id: ID!
   name: String!
-  user_id: String!
+  owner: String!
   pattern_file: String!
   location: Location!
   visibility: String!
@@ -442,12 +385,13 @@ type PerfProfile {
   qps: Int
   total_results: Int
   updated_at: String
-  user_id: String!
+  owner: String!
   request_headers: String
   request_cookies: String
   request_body: String
   content_type: String
   service_mesh: String
+  metadata: Map
 }
 
 type MesheryResult {
@@ -460,7 +404,7 @@ type MesheryResult {
   server_metrics: String
   server_board_config: String
   test_start_time: String
-  user_id: String
+  owner: String
   updated_at: String
   created_at: String
 }
@@ -473,14 +417,29 @@ input PageFilter {
   from: String
   to: String
   updated_after: String
+  visibility: [String!]
+  metrics: String
+  populate: [String]
 }
+
+# ============== CATALOG =============================
 
 input CatalogSelector {
+  page: String!
+  pagesize: String!
   search: String!
   order: String!
+  metrics: String
+  populate: [String]
+  class: [String]
+  technology: [String]
+  patternType: [String]
+  userid: [String]
+  orgID: [String]
+  workspaceID: [String]
 }
 
-# ================ TELEMETRY ==================== 
+# ================ TELEMETRY ====================
 
 
 type TelemetryComp {
@@ -540,39 +499,14 @@ type Query {
     filter: ServiceMeshFilter
   ): [DataPlane!]!
 
-  # Query status of Meshery Operator in your cluster
-  getOperatorStatus(
-        k8scontextID: String!
-  ): OperatorStatus
-
   # Query to resync the cluster discovery
   resyncCluster(
     # Selector to control several resync actions
     selector: ReSyncActions
     k8scontextID: String!
-  ): Status!
+  ): Status!  @KubernetesMiddleware
 
-  # Check the Meshsync Status
-  getMeshsyncStatus(
-        k8scontextID: String!
-  ): OperatorControllerStatus!
-
-  # Check the Meshsync Status and deploy if not enabled
-  deployMeshsync( # what to do in-order to deploy meshsync on multiple clusters/contexts
-        k8scontextID: String!
-  ): Status!
-
-  # Check is Meshey Server is connected to NATS
-  getNatsStatus(
-        k8scontextID: String!
-  ): OperatorControllerStatus!
-
-  # Check is Meshey Server is connected to NATS, if not connect to the NATS Server
-  connectToNats(
-        k8scontextID: String!
-  ): Status!
-
-  # Query available Namesapces in your cluster
+  # Query available Namespaces in your cluster
   getAvailableNamespaces(
         k8sClusterIDs: [String!]
   ): [NameSpace!]!
@@ -592,14 +526,7 @@ type Query {
   # Query for fetching all patterns with selector
   fetchPatterns(selector: PageFilter!): PatternPageResult!
 
-  # Query for getting workloads
-  getWorkloads(name: String, id: ID, trim: Boolean): [OAMCapability]
-  # Query for getting traits
-  getTraits(name: String, id: ID, trim: Boolean): [OAMCapability]
-  # Query for getting scopes
-  getScopes(name: String, id: ID, trim: Boolean): [OAMCapability]
-
-  # Query for getting kubectl describe details with meshkit 
+  # Query for getting kubectl describe details with meshkit
   getKubectlDescribe(name: String!, kind: String!, namespace: String!): KctlDescribeDetails!
 
   # Query for getting Pattern Catalog from remote provider
@@ -608,7 +535,7 @@ type Query {
   fetchFilterCatalogContent(selector: CatalogSelector): [CatalogFilter!]!
 
   # Query for getting cluster info
-  getClusterResources(k8scontextIDs: [String!], namespace: String!): ClusterResources!
+  # getClusterResources(k8scontextIDs: [String!], namespace: String!): ClusterResources!
 
   # Query for meshmodel summary
   getMeshModelSummary(selector: MeshModelSummarySelector!): MeshModelSummary!
@@ -620,83 +547,43 @@ type Query {
 
 #
 
+# Input for status change of Meshery Operator
+input AdapterStatusInput {
+  # Desired status for Meshery Operator
+  targetStatus: Status!
+
+  # The port on which adapter will be deployed
+  targetPort: String!
+
+  # Name of the adapter to be deployed
+  adapter: String!
+}
+
 type Mutation {
   # Change the Operator Status
-  changeOperatorStatus(input: OperatorStatusInput): Status!
+  changeOperatorStatus(input: OperatorStatusInput): Status! @KubernetesMiddleware
+
+  # Change the Adapter Status
+  changeAdapterStatus(input: AdapterStatusInput): Status! @KubernetesMiddleware
 }
 
-type Subscription {
-  # Listen to changes in status of Addons available (Eg. Prometheus and Grafana)
-  listenToAddonState(
-    # Select Mesh Type
-    filter: ServiceMeshFilter
-  ): [AddonList!]!
-
-  # Listen to changes in Control Plane data for a Service Mesh (or all) in your cluster
-  listenToControlPlaneState(
-    # Filter Control Plane Query
-    filter: ServiceMeshFilter
-  ): [ControlPlane!]!
-
-  # Listen to changes in Data Plane data for a Service Mesh (or all) in your cluster
-  listenToDataPlaneState(
-    # Filter Control Plane Query
-    filter: ServiceMeshFilter
-  ): [DataPlane!]!
-
-  # Listen to changes in status of Meshery Operator in your cluster
-  listenToOperatorState(
-    k8scontextIDs: [String!]
-  ): OperatorStatusPerK8sContext
-
-  # Listen to changes in the list of available Namesapces in your cluster
-  listenToMeshSyncEvents(
-    k8scontextIDs: [String!]
-  ): OperatorControllerStatusPerK8sContext
-
-  # Listen to changes in Performance Profiles
-  subscribePerfProfiles(selector: PageFilter!): PerfPageProfiles!
-
-  # Listen to all results for profile ID
-  subscribePerfResults(selector: PageFilter!, profileID: String!): PerfPageResult!
-
-  # Listen to changes in Broker (NATS) Connection
-  subscribeBrokerConnection: Boolean!
-
-  # Listen to changes in the status of meshery controllers
-  subscribeMesheryControllersStatus(
-    k8scontextIDs: [String!]
-  ): [MesheryControllersStatusListItem!]!
-  
-  # Listen to the events that MeshSync is sending through Meshery Broker.
-  # Note: It does not listen to the changes in meshery database, but to meshsync events
-  subscribeMeshSyncEvents(
-    k8scontextIDs: [String!]
-  ) : MeshSyncEvent!
-
-  subscribeConfiguration(applicationSelector: PageFilter!, patternSelector: PageFilter!, filterSelector: PageFilter!) : ConfigurationPage!
-
-  subscribeClusterResources(
-    k8scontextIDs: [String!],
-    namespace: String!
-  ): ClusterResources!
-
-  subscribeK8sContext(selector: PageFilter!) : K8sContextsPage!
-
-  subscribeMeshModelSummary(selector: MeshModelSummarySelector!) : MeshModelSummary!
-
-}
-
-type OAMCapability {
-  oam_definition: Any
-  id: String
-  oam_ref_schema: String
-  host: String
-  restricted: Boolean
-  metadata: Any
-}
+# NOTE: there is no `type Subscription` any more — GraphQL subscriptions have
+# been fully retired from Meshery Server, and with them the graphql-ws WebSocket
+# transport. Real-time surfaces use Server-Sent Events; everything else is REST.
+#
+#   subscribeEvents                  -> GET /api/system/events/subscribe (SSE)
+#   subscribeMesheryControllersStatus-> GET /api/system/controllers/status/subscribe (SSE)
+#   subscribeK8sContext              -> GET /api/integrations/connections?kind=kubernetes
+#   subscribePerfProfiles/Results    -> GET /api/user/performance/profiles[/{id}/results]
+#   subscribeClusterResources        -> GET /api/system/meshsync/resources[/summary]
+#   subscribeMeshModelSummary        -> GET /api/meshmodels/{components,relationships}
+#   subscribeConfiguration           -> GET /api/pattern, GET /api/filter
+#
+# The last four were pure refetch-on-signal loops over an equivalent Query, and
+# the UI now refetches via RTK cache invalidation instead.
 
 type KctlDescribeDetails {
   describe: String
   ctxid: String
+
 }

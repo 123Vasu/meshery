@@ -1,4 +1,4 @@
-// Copyright 2020 Layer5, Inc.
+// Copyright Meshery Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,47 +22,50 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const example = `  # bash <= 3.2
-  source /dev/stdin <<< "$(mesheryctl completion bash)"
+const example = `
+// ### bash <= 3.2
+source /dev/stdin <<< "$(mesheryctl completion bash)"
 
-  # bash >= 4.0
-  source <(mesheryctl completion bash)
+// bash <= 3.2 on osx
+// ensure you have bash-completion 1.3+
+brew install bash-completion 
+mesheryctl completion bash > $(brew --prefix)/etc/bash_completion.d/mesheryctl
 
-  # bash <= 3.2 on osx
-  brew install bash-completion # ensure you have bash-completion 1.3+
-  mesheryctl completion bash > $(brew --prefix)/etc/bash_completion.d/mesheryctl
+// ### bash >= 4.0
+source <(mesheryctl completion bash)
 
-  # bash >= 4.0 on osx
-  brew install bash-completion@2
-  mesheryctl completion bash > $(brew --prefix)/etc/bash_completion.d/mesheryctl
+// bash >= 4.0 on osx
+brew install bash-completion@2
+mesheryctl completion bash > $(brew --prefix)/etc/bash_completion.d/mesheryctl
 
-  # zsh
+// ### zsh
+// If shell completion is not already enabled in your environment you will need
+// to enable it.  You can execute the following once:
+// Might need to start a new shell for this setup to take effect.
+$ echo "autoload -U compinit; compinit" >> ~/.zshrc
+source <(mesheryctl completion zsh)
 
-  # If shell completion is not already enabled in your environment you will need
-  # to enable it.  You can execute the following once:
-  # Might need to start a new shell for this setup to take effect.
-  $ echo "autoload -U compinit; compinit" >> ~/.zshrc
+// zsh on osx / oh-my-zsh
+COMPLETION_DIR=$(echo $fpath | grep -o '[^ ]*completions' | grep -v cache) && mkdir -p $COMPLETION_DIR && mesheryctl completion zsh > "${COMPLETION_DIR}/_mesheryctl"
 
-  source <(mesheryctl completion zsh)
-
-  # zsh on osx / oh-my-zsh
-  COMPLETION_DIR=$(echo $fpath | grep -o '[^ ]*completions' | grep -v cache) && mkdir -p $COMPLETION_DIR && mesheryctl completion zsh > "${COMPLETION_DIR}/_mesheryctl"
-
-  # fish:
-  mesheryctl completion fish | source
-  # To load fish shell completions for each session, execute once:
-  mesheryctl completion fish > ~/.config/fish/completions/mesheryctl.fish`
+// ### fish:
+mesheryctl completion fish | source
+// To load fish shell completions for each session, execute once:
+mesheryctl completion fish > ~/.config/fish/completions/mesheryctl.fish`
 
 // completionCmd represents the completion command
 var completionCmd = &cobra.Command{
 	Use:     "completion [bash|zsh|fish]",
-	Short:   "Output shell completion code",
+	Short:   "Generate shell completion scripts",
 	Long:    "Output shell completion code",
 	Example: example,
 	Args: func(_ *cobra.Command, args []string) error {
 		const errMsg = `Usage: mesheryctl completion [bash|zsh|fish]`
 		if len(args) == 0 {
 			return fmt.Errorf("shell type not provided, please provide the required type from [bash|zsh|fish].\n\n%s", errMsg)
+		}
+		if len(args) > 1 {
+			return fmt.Errorf("too many arguments, expected exactly one shell type from [bash|zsh|fish], got %d.\n\n%s", len(args), errMsg)
 		}
 		return nil
 	},

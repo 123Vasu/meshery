@@ -1,11 +1,14 @@
 package models
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/jinzhu/copier"
+	"github.com/meshery/meshkit/logger"
 	"github.com/sirupsen/logrus"
+	"github.com/spf13/viper"
 )
 
 // MapPreferencePersister assists with persisting session in a badger store
@@ -22,10 +25,18 @@ func NewMapPreferencePersister() (*MapPreferencePersister, error) {
 
 // ReadFromPersister reads the session data for the given userID
 func (s *MapPreferencePersister) ReadFromPersister(userID string) (*Preference, error) {
-	data := &Preference{
-		AnonymousUsageStats:  true,
-		AnonymousPerfResults: true,
+	logLevel := viper.GetInt("LOG_LEVEL")
+	if viper.GetBool("DEBUG") {
+		logLevel = int(logrus.DebugLevel)
 	}
+	log, err := logger.New("meshery", logger.Options{
+		Format:   logger.SyslogLogFormat,
+		LogLevel: logLevel,
+	})
+	if err != nil {
+		logrus.Error(err)
+	}
+	data := NewDefaultPreference()
 
 	if s.db == nil {
 		return nil, ErrDBConnection
@@ -37,16 +48,26 @@ func (s *MapPreferencePersister) ReadFromPersister(userID string) (*Preference, 
 
 	dataCopyB, ok := s.db.Load(userID)
 	if ok {
-		logrus.Debugf("retrieved session for user with id: %s", userID)
+		if log != nil {
+			log.Debug(fmt.Sprintf("retrieved session for user with id: %s", userID))
+		}
 		newData, ok1 := dataCopyB.(*Preference)
 		if ok1 {
-			logrus.Debugf("session for user with id: %s was read in tact.", userID)
+			if log != nil {
+				log.Debug(fmt.Sprintf("session for user with id: %s was read in tact.", userID))
+			}
 			data = newData
 		} else {
-			logrus.Warnf("session for user with id: %s was NOT read in tact.", userID)
+			if log != nil {
+				log.Warn(ErrSessionNotReadIntact(userID))
+			}
 		}
 	} else {
-		logrus.Warnf("unable to find session for user with id: %s.", userID)
+		if log != nil {
+			log.Debug(ErrSessionNotFound(userID))
+		}
+		// Do not store the freshly created default preference on read-miss.
+		// Let callers explicitly persist preferences via WriteToPersister.
 	}
 	return data, nil
 }
@@ -64,15 +85,13 @@ func (s *MapPreferencePersister) WriteToPersister(userID string, data *Preferenc
 	if data == nil {
 		return ErrNilConfigData
 	}
-	data.UpdatedAt = time.Now()
-	newSess := &Preference{
-		AnonymousUsageStats:  true,
-		AnonymousPerfResults: true,
-	}
+
+	newSess := NewDefaultPreference()
 	if err := copier.Copy(newSess, data); err != nil {
 		return ErrSessionCopy(err)
 	}
 
+	newSess.UpdatedAt = time.Now()
 	s.db.Store(userID, newSess)
 
 	return nil

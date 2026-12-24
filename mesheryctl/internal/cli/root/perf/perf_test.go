@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/layer5io/meshery/mesheryctl/pkg/utils"
+	"github.com/meshery/meshery/mesheryctl/pkg/utils"
 )
 
 func TestPerfCmd(t *testing.T) {
@@ -17,6 +17,7 @@ func TestPerfCmd(t *testing.T) {
 		ExpectError bool
 	}{
 		{"Invalid command", []string{"invalid"}, true},
+		{"Empty command argument", []string{""}, true},
 	}
 
 	// Run tests
@@ -32,5 +33,6 @@ func TestPerfCmd(t *testing.T) {
 			}
 			t.Error("Failed")
 		})
+		t.Log("Perf tests Passed")
 	}
 }
